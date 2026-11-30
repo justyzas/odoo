@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <menuitem id="menu_unifi_attendance_root" name="UniFi Attendance"
+              web_icon="hr,static/description/icon.png" sequence="76"
+              groups="group_unifi_attendance_user"/>
+
+    <menuitem id="menu_unifi_attendance_matrix" name="Weekly Overview" parent="menu_unifi_attendance_root"
+              action="attendance_matrix_action" sequence="5"/>
+    <menuitem id="menu_unifi_attendance_days" name="Daily Attendance" parent="menu_unifi_attendance_root"
+              action="attendance_day_action" sequence="10"/>
+    <menuitem id="menu_unifi_attendance_employees" name="Employees" parent="menu_unifi_attendance_root"
+              action="unifi_employee_action" sequence="12"/>
+    <menuitem id="menu_unifi_attendance_absent_today" name="Absent Today" parent="menu_unifi_attendance_root"
+              action="attendance_day_action_absent_today" sequence="15"/>
+    <menuitem id="menu_unifi_attendance_exceptions" name="Exceptions" parent="menu_unifi_attendance_root"
+              action="attendance_exception_action" sequence="20"/>
+
+    <menuitem id="menu_unifi_attendance_roster_root" name="Shift Roster" parent="menu_unifi_attendance_root"
+              sequence="30"/>
+    <menuitem id="menu_unifi_attendance_roster" name="Roster" parent="menu_unifi_attendance_roster_root"
+              action="attendance_roster_action" sequence="10"/>
+    <menuitem id="menu_unifi_attendance_roster_import" name="Import from Excel" parent="menu_unifi_attendance_roster_root"
+              action="attendance_roster_import_action" sequence="20"/>
+
+    <menuitem id="menu_unifi_attendance_config" name="Configuration" parent="menu_unifi_attendance_root"
+              sequence="90" groups="group_unifi_attendance_manager"/>
+    <menuitem id="menu_unifi_attendance_settings" name="Settings" parent="menu_unifi_attendance_config"
+              action="unifi_settings_action" sequence="5"/>
+    <menuitem id="menu_unifi_attendance_users" name="UniFi Users" parent="menu_unifi_attendance_config"
+              action="unifi_user_action" sequence="10"/>
+    <menuitem id="menu_unifi_attendance_events" name="UniFi Events" parent="menu_unifi_attendance_config"
+              action="unifi_event_action" sequence="20"/>
+    <menuitem id="menu_unifi_attendance_calendars" name="Working Schedules" parent="menu_unifi_attendance_config"
+              action="resource.action_resource_calendar_form" sequence="30"/>
+    <menuitem id="menu_unifi_attendance_shift_types" name="Shift Types" parent="menu_unifi_attendance_config"
+              action="attendance_shift_type_action" sequence="35"/>
+
+</odoo>

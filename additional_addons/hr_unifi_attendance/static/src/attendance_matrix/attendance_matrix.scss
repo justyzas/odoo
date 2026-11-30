@@ -1,0 +1,67 @@
+.o_unifi_matrix {
+    .o_unifi_matrix_body {
+        overflow: auto;
+    }
+
+    .o_unifi_matrix_table {
+        th, td {
+            vertical-align: middle;
+            white-space: nowrap;
+        }
+
+        thead th {
+            position: sticky;
+            top: 0;
+            z-index: 2;
+            background-color: $o-view-background-color;
+        }
+
+        .o_unifi_name_col {
+            position: sticky;
+            left: 0;
+            z-index: 1;
+            background-color: $o-view-background-color;
+            min-width: 200px;
+        }
+
+        thead .o_unifi_name_col {
+            z-index: 3;
+        }
+
+        .o_unifi_cell {
+            cursor: pointer;
+            min-width: 64px;
+        }
+    }
+
+    .o_unifi_weekend {
+        background-color: rgba($gray-500, 0.12);
+    }
+
+    .o_unifi_today {
+        box-shadow: inset 0 0 0 2px rgba($primary, 0.5);
+    }
+
+    .o_unifi_cell_badge {
+        display: inline-block;
+        min-width: 2.6rem;
+        padding: 0.1rem 0.35rem;
+        border-radius: 0.25rem;
+        font-size: 0.8rem;
+        text-align: center;
+    }
+
+    .o_unifi_shift {
+        font-size: 0.7rem;
+        line-height: 1;
+        margin-top: 0.1rem;
+        color: $gray-600;
+    }
+
+    .o_unifi_present { background-color: rgba($success, 0.2); color: shade-color($success, 40%); }
+    .o_unifi_absent { background-color: rgba($danger, 0.2); color: shade-color($danger, 30%); font-weight: bold; }
+    .o_unifi_excused { background-color: rgba($info, 0.2); color: shade-color($info, 50%); }
+    .o_unifi_holiday { background-color: rgba($gray-500, 0.25); color: $gray-700; }
+    .o_unifi_non_working { color: $gray-500; }
+    .o_unifi_pending { background-color: rgba($warning, 0.2); color: shade-color($warning, 50%); }
+}

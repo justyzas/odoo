@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="unifi_user_view_list" model="ir.ui.view">
+        <field name="name">unifi.user.list</field>
+        <field name="model">unifi.user</field>
+        <field name="arch" type="xml">
+            <list create="0" editable="bottom" decoration-warning="not employee_id">
+                <field name="name" readonly="1"/>
+                <field name="employee_id" widget="many2one_avatar_employee"/>
+                <field name="employee_number" optional="show"/>
+                <field name="email" optional="hide"/>
+                <field name="status" optional="show"/>
+                <field name="event_count"/>
+                <field name="unifi_id" optional="hide"/>
+                <button name="action_view_events" type="object" string="Events" icon="fa-list" invisible="not event_count"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="unifi_user_view_search" model="ir.ui.view">
+        <field name="name">unifi.user.search</field>
+        <field name="model">unifi.user</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="name"/>
+                <field name="employee_id"/>
+                <filter name="unlinked" string="Not linked" domain="[('employee_ids', '=', False)]"/>
+                <filter name="linked" string="Linked" domain="[('employee_ids', '!=', False)]"/>
+                <separator/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]"/>
+            </search>
+        </field>
+    </record>
+
+    <record id="unifi_user_action" model="ir.actions.act_window">
+        <field name="name">UniFi Users</field>
+        <field name="res_model">unifi.user</field>
+        <field name="view_mode">list</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">No UniFi users yet</p>
+            <p>Use "Sync UniFi users" in the settings. Users are matched to employees by Badge ID or name; link the rest here.</p>
+        </field>
+    </record>
+
+</odoo>

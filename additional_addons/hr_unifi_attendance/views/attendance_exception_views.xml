@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="attendance_exception_view_list" model="ir.ui.view">
+        <field name="name">attendance.exception.list</field>
+        <field name="model">attendance.exception</field>
+        <field name="arch" type="xml">
+            <list>
+                <field name="employee_id" widget="many2one_avatar_employee"/>
+                <field name="department_id" optional="show"/>
+                <field name="date_from"/>
+                <field name="date_to"/>
+                <field name="reason"/>
+                <field name="note" optional="show"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="attendance_exception_view_form" model="ir.ui.view">
+        <field name="name">attendance.exception.form</field>
+        <field name="model">attendance.exception</field>
+        <field name="arch" type="xml">
+            <form>
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="employee_id"/>
+                            <field name="reason"/>
+                        </group>
+                        <group>
+                            <field name="date_from"/>
+                            <field name="date_to"/>
+                        </group>
+                    </group>
+                    <field name="note" placeholder="Note..."/>
+                </sheet>
+                <chatter/>
+            </form>
+        </field>
+    </record>
+
+    <record id="attendance_exception_view_search" model="ir.ui.view">
+        <field name="name">attendance.exception.search</field>
+        <field name="model">attendance.exception</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="employee_id"/>
+                <field name="department_id"/>
+                <filter name="active_now" string="Current and future"
+                        domain="[('date_to', '&gt;=', context_today().strftime('%Y-%m-%d'))]"/>
+                <group>
+                    <filter name="group_reason" string="Reason" context="{'group_by': 'reason'}"/>
+                    <filter name="group_employee" string="Employee" context="{'group_by': 'employee_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="attendance_exception_action" model="ir.actions.act_window">
+        <field name="name">Attendance Exceptions</field>
+        <field name="res_model">attendance.exception</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">Record an exception</p>
+            <p>An exception (vacation, sick leave, trip, forgotten phone...) marks the days as excused, so no absence alert is sent. It always has an end date.</p>
+        </field>
+    </record>
+
+</odoo>

@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="attendance_day_view_list" model="ir.ui.view">
+        <field name="name">attendance.day.list</field>
+        <field name="model">attendance.day</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0"
+                  decoration-danger="status == 'absent'"
+                  decoration-success="status == 'present'"
+                  decoration-info="status == 'excused'"
+                  decoration-muted="status in ('holiday', 'non_working', 'pending')">
+                <field name="date"/>
+                <field name="employee_id" widget="many2one_avatar_employee"/>
+                <field name="department_id" optional="show"/>
+                <field name="status" widget="badge"
+                       decoration-danger="status == 'absent'"
+                       decoration-success="status == 'present'"
+                       decoration-info="status == 'excused'"/>
+                <field name="first_seen" optional="show"/>
+                <field name="last_seen" optional="show"/>
+                <field name="span_hours" widget="float_time" optional="hide"/>
+                <field name="event_count" optional="show"/>
+                <field name="shift_type_id" optional="show"/>
+                <field name="exception_id" optional="show"/>
+                <field name="calendar_id" optional="hide"/>
+                <button name="action_view_events" type="object" string="Events" icon="fa-list"
+                        invisible="not event_count" groups="hr_unifi_attendance.group_unifi_attendance_manager"/>
+                <button name="action_create_exception" type="object" string="Add exception" icon="fa-calendar-times-o"
+                        invisible="status != 'absent'"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="attendance_day_view_search" model="ir.ui.view">
+        <field name="name">attendance.day.search</field>
+        <field name="model">attendance.day</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="employee_id"/>
+                <field name="department_id"/>
+                <filter name="today" string="Today" domain="[('date', '=', context_today().strftime('%Y-%m-%d'))]"/>
+                <filter name="this_month" string="This Month" date="date" default_period="month"/>
+                <separator/>
+                <filter name="absent" string="Absent" domain="[('status', '=', 'absent')]"/>
+                <filter name="present" string="Present" domain="[('status', '=', 'present')]"/>
+                <filter name="excused" string="Excused" domain="[('status', '=', 'excused')]"/>
+                <group>
+                    <filter name="group_date" string="Date" context="{'group_by': 'date:day'}"/>
+                    <filter name="group_employee" string="Employee" context="{'group_by': 'employee_id'}"/>
+                    <filter name="group_department" string="Department" context="{'group_by': 'department_id'}"/>
+                    <filter name="group_status" string="Status" context="{'group_by': 'status'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="attendance_day_view_pivot" model="ir.ui.view">
+        <field name="name">attendance.day.pivot</field>
+        <field name="model">attendance.day</field>
+        <field name="arch" type="xml">
+            <pivot string="Attendance">
+                <field name="employee_id" type="row"/>
+                <field name="status" type="col"/>
+            </pivot>
+        </field>
+    </record>
+
+    <record id="attendance_day_action" model="ir.actions.act_window">
+        <field name="name">Daily Attendance</field>
+        <field name="res_model">attendance.day</field>
+        <field name="view_mode">list,pivot</field>
+        <field name="context">{'search_default_this_month': 1}</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">No attendance yet</p>
+            <p>Days are built from UniFi gate and barrier events of employees linked to a UniFi user.</p>
+        </field>
+    </record>
+
+    <record id="attendance_matrix_action" model="ir.actions.client">
+        <field name="name">Weekly Overview</field>
+        <field name="tag">hr_unifi_attendance.attendance_matrix</field>
+    </record>
+
+    <record id="attendance_day_action_absent_today" model="ir.actions.act_window">
+        <field name="name">Absent Today</field>
+        <field name="res_model">attendance.day</field>
+        <field name="view_mode">list</field>
+        <field name="context">{'search_default_today': 1, 'search_default_absent': 1}</field>
+    </record>
+
+</odoo>

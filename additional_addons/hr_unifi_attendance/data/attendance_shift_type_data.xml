@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Codes used in Armetlina's monthly roster ("Grafikas"). Editable, not overwritten on update. -->
+    <data noupdate="1">
+        <record id="shift_type_ia" model="attendance.shift.type">
+            <field name="code">IA</field>
+            <field name="name">IA pamaina 06:00–14:30</field>
+            <field name="kind">work</field>
+            <field name="hour_from">6.0</field>
+            <field name="hour_to">14.5</field>
+            <field name="check_time">6.75</field>
+            <field name="sequence">1</field>
+        </record>
+        <record id="shift_type_i" model="attendance.shift.type">
+            <field name="code">I</field>
+            <field name="name">I pamaina 07:00–15:30</field>
+            <field name="kind">work</field>
+            <field name="hour_from">7.0</field>
+            <field name="hour_to">15.5</field>
+            <field name="check_time">7.75</field>
+            <field name="sequence">2</field>
+        </record>
+        <record id="shift_type_ii" model="attendance.shift.type">
+            <field name="code">II</field>
+            <field name="name">II pamaina 14:00–22:30</field>
+            <field name="kind">work</field>
+            <field name="hour_from">14.0</field>
+            <field name="hour_to">22.5</field>
+            <field name="check_time">14.75</field>
+            <field name="sequence">3</field>
+        </record>
+        <record id="shift_type_a" model="attendance.shift.type">
+            <field name="code">A</field>
+            <field name="name">Atostogos</field>
+            <field name="kind">excused</field>
+            <field name="sequence">10</field>
+        </record>
+        <record id="shift_type_l" model="attendance.shift.type">
+            <field name="code">L</field>
+            <field name="name">Liga</field>
+            <field name="kind">excused</field>
+            <field name="sequence">11</field>
+        </record>
+        <record id="shift_type_ta" model="attendance.shift.type">
+            <field name="code">TA</field>
+            <field name="name">Tėvystės atostogos</field>
+            <field name="kind">excused</field>
+            <field name="sequence">12</field>
+        </record>
+        <record id="shift_type_s" model="attendance.shift.type">
+            <field name="code">S</field>
+            <field name="name">Šventė</field>
+            <field name="kind">holiday</field>
+            <field name="sequence">20</field>
+        </record>
+        <record id="shift_type_off" model="attendance.shift.type">
+            <field name="code">-</field>
+            <field name="name">Poilsio diena (tuščias langelis)</field>
+            <field name="kind">off</field>
+            <field name="sequence">30</field>
+        </record>
+    </data>
+</odoo>
