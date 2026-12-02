@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 {
-    "name": "GanntLT 3.4",
-    "summary": "GanntLT 3.4 - Interaktyvus projektų ir užduočių Gantt tvarkaraštis (Timeline)",
+    "name": "GanntLT 3.5",
+    "summary": "GanntLT 3.5 - Interaktyvus projektų ir užduočių Gantt tvarkaraštis (Timeline)",
     "description": """
-GanntLT 3.4 - Pažangus Gantt tvarkaraštis projektams ir užduotims
+GanntLT 3.5 - Pažangus Gantt tvarkaraštis projektams ir užduotims
 ================================================================
 
 Idėjos autorius ir savininkas:
@@ -16,7 +16,7 @@ Benas Jasiulis
 * Automatiškai sukuria planuojamų datų laukus (planned_date_start, planned_date_end) su integruotu daterange pasirinkimu.
 * Integruoja modernų DHTMLX Gantt (Timeline) vaizdą tiesiogiai į Odoo projektų ir užduočių peržiūros perjungiklį (View Switcher - 3 horizontalių juostelių „Timeline“ piktograma).
 
-Pagrindinės funkcijos (v3.4):
+Pagrindinės funkcijos (v3.5):
 ----------------------------
 * Griežtas 4 lygių prieigos valdymas per „GanntLT“ teisių meniu (No / Can View / Can Track Time / Can Edit) — be jokių „Project Administrator“ apėjimų; esant „No“, Timeline perjungiklis paslepiamas.
 * Pilnas suderinamumas su serveriais, kuriuose įdiegti OCA web_timeline / project_timeline (priority=1 + js_class=gannt_lt_timeline).
@@ -25,18 +25,19 @@ Pagrindinės funkcijos (v3.4):
   - GanntLT: Can View (100% tik peržiūrai skirta Gantt laiko juosta, darbo laikmatis paslėptas).
   - GanntLT: Can Track Time (100% tik peržiūrai skirta Gantt laiko juosta, leidžiamas darbo laikmatis užduoties formoje).
   - GanntLT: Can Edit (pilnas interaktyvus Gantt redagavimas ir darbo laikmačio valdymas).
-* 4 sekcijų projekto struktūra: Projekto užduotys, Pirkimai (PO), Gamyba (MO) ir Pristatymas (DO) + „Visi gamybos užsakymai (MO)“ filtras.
+* Projektuose su tiekimo dokumentais – 4 sekcijos: Projekto užduotys, Pirkimai (PO), Gamyba (MO) ir Pristatymas (DO) + „Visi gamybos užsakymai (MO)“ filtras.
 * Interaktyvus vilkimas (Drag-and-Drop) ir trukmės keitimas kairiąja/dešiniąja rankenėle realiuoju laiku (tik Can Edit teisei).
 * Pilnas veiksmų atšaukimas (Undo / Atšaukti mygtukas ir Ctrl+Z trumpinys iki 50 veiksmų).
 * Daugiapakopis hierarchinis vaizdas: Projektai -> Gairės (Milestones) -> Užduotys -> Po-užduotys -> Po-po-užduotys.
 * Kaskadinis perkėlimas: perkeliant projektą ar tėvinę užduotį, visi vidiniai elementai sinchroniškai pasislenka kartu.
 * Konteinerio ribų apsauga: tėvinė užduotis ar projektas niekada negali būti trumpesnis nei vidinės užduotys.
 * Išmanus pritraukimas (Magnetic Snapping) prie tinklelio ir gretimų užduočių pradžios/pabaigos taškų.
-* Dinaminis kalibruotas mastelis: 24 zoom lygiai nuo 0% iki 100% (Metai, Pusmečiai, Mėnesiai, Savaitės, Dienos, Valandos, 30m, 15m, 1m) su nuliniu antraščių persidengimu.
+* Tolygus logaritminis mastelis nuo ~2 metų iki ~2 valandų (1 min. tikslumas) su 3 eilučių slenkančia antrašte ir greituoju „Dienos“ mygtuku.
 * Pažymėti savaitgaliai ir Lietuvos valstybinės šventės.
-* Darbo valandų (8:00 - 17:00, 8 val./d.) vizualinis išskyrimas bei interaktyvus konfigūravimo popover langas su localStorage išsaugojimu.
-* Tiksli terminų ir vėlavimo logika (R1, R2, R3 taisyklės) su raudonomis vėlavimo uodegėlėmis (+ uodegėlė) bei kaskadavimu tėvams.
-* Ankstyvo atlikimo indikatorius (- uodegėlė) atlikus užduotis anksčiau numatytos datos, nesutraukiant planuotos juostos.
+* Darbo valandų (8:00 - 17:00, pietūs 12:45-13:45) vizualinis išskyrimas bei rodymo popover langas.
+* Planuojamos datos = darbo laikotarpis; Terminas = faktinė pabaiga, automatiškai pažymima paspaudus „Atlikta“ (užduotys), „Complete“ (projektai) ir „Pasiekta“ (gairės); laukas pilkas, taisyti gali tik „Can Edit“.
+* Vėlavimo (+, raudona) ir ankstyvo atlikimo (-, žalia) uodegėlės pagal „Atlikta“ žymą; nebaigti pavėlavę darbai – blyški dryžuota uodegėlė iki šiandien ir 🔥.
+* Darbo laikmatis: viena vykdoma užduotis darbuotojui (pradedant kitą – privaloma pristabdymo priežastis), įskaitomos tik darbo valandos, po vieną žiniaraščio eilutę dienai.
 * Išspręstas hierarchinis konfliktas: vėlavimas griežtai dominuoja tėvinį konteinerį, anuliuodamas ankstyvumą, jei bent viena sub-užduotis viršija planą.
 * Minučių apvalinimas į viršų (Ceil Rounding, min. 1 min., 15s -> 1 min.) ir aiškios užvedimo kortelės be trupmeninių 0.1h.
 * Gimtoji Odoo MRP sąsaja: Pradėti (btn-primary), Pristabdyti (btn-secondary) su Odoo pauzės vedliu ir Baigti (btn-success).
@@ -45,7 +46,7 @@ Pagrindinės funkcijos (v3.4):
 * Pilna formos navigacija dvigubu paspaudimu ir Odoo ConfirmationDialog trynimo patvirtinimui.
 * Greitas tiesioginis projekto tvarkaraščio eksportas į profesionalų Excel (.xlsx) su hierarchiniu medžiu ir Gantt juostomis.
 """,
-    "version": "3.4.0",
+    "version": "3.5.0",
     "category": "Project Management",
     "author": "Benas Jasiulis",
     "maintainer": "Benas Jasiulis",
@@ -64,6 +65,7 @@ Pagrindinės funkcijos (v3.4):
         "web.assets_backend": [
             "GanntLT/static/src/components/task_timer_widget/task_timer_widget.js",
             "GanntLT/static/src/components/task_timer_widget/task_timer_widget.xml",
+            "GanntLT/static/src/components/task_timer_widget/task_timer_widget.scss",
             "GanntLT/static/src/views/timeline_loader.js",
         ],
         "web.assets_backend_lazy": [

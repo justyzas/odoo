@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="unifi_event_view_list" model="ir.ui.view">
+        <field name="name">unifi.event.list</field>
+        <field name="model">unifi.event</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" decoration-muted="not is_presence">
+                <field name="timestamp"/>
+                <field name="employee_id" widget="many2one_avatar_employee"/>
+                <field name="actor_name"/>
+                <field name="door_name"/>
+                <field name="result"/>
+                <field name="message" optional="show"/>
+                <field name="credential_provider" optional="hide"/>
+                <field name="is_presence" optional="hide"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="unifi_event_view_form" model="ir.ui.view">
+        <field name="name">unifi.event.form</field>
+        <field name="model">unifi.event</field>
+        <field name="arch" type="xml">
+            <form create="0" edit="0">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="timestamp"/>
+                            <field name="employee_id"/>
+                            <field name="unifi_user_id"/>
+                            <field name="actor_name"/>
+                            <field name="actor_type"/>
+                            <field name="is_presence"/>
+                        </group>
+                        <group>
+                            <field name="door_name"/>
+                            <field name="result"/>
+                            <field name="message"/>
+                            <field name="event_type"/>
+                            <field name="credential_provider"/>
+                            <field name="unifi_key"/>
+                        </group>
+                    </group>
+                    <field name="raw"/>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="unifi_event_view_search" model="ir.ui.view">
+        <field name="name">unifi.event.search</field>
+        <field name="model">unifi.event</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="employee_id"/>
+                <field name="actor_name"/>
+                <field name="door_name"/>
+                <filter name="presence" string="Counts as presence" domain="[('is_presence', '=', True)]"/>
+                <filter name="unlinked" string="Not linked to an employee"
+                        domain="[('employee_id', '=', False), ('unifi_user_id', '!=', False)]"/>
+                <filter name="blocked" string="Denied" domain="[('result', '!=', 'ACCESS')]"/>
+                <filter name="timestamp" string="Date" date="timestamp"/>
+                <group>
+                    <filter name="group_employee" string="Employee" context="{'group_by': 'employee_id'}"/>
+                    <filter name="group_door" string="Door / Gate" context="{'group_by': 'door_name'}"/>
+                    <filter name="group_day" string="Day" context="{'group_by': 'timestamp:day'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="unifi_event_action" model="ir.actions.act_window">
+        <field name="name">UniFi Events</field>
+        <field name="res_model">unifi.event</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+</odoo>

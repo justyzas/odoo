@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Shift types -->
+    <record id="attendance_shift_type_view_list" model="ir.ui.view">
+        <field name="name">attendance.shift.type.list</field>
+        <field name="model">attendance.shift.type</field>
+        <field name="arch" type="xml">
+            <list editable="bottom">
+                <field name="sequence" widget="handle"/>
+                <field name="code"/>
+                <field name="name"/>
+                <field name="kind"/>
+                <field name="hour_from" widget="float_time" invisible="kind != 'work'"/>
+                <field name="hour_to" widget="float_time" invisible="kind != 'work'"/>
+                <field name="check_time" widget="float_time" invisible="kind != 'work'"/>
+                <field name="active" column_invisible="True"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="attendance_shift_type_action" model="ir.actions.act_window">
+        <field name="name">Shift Types</field>
+        <field name="res_model">attendance.shift.type</field>
+        <field name="view_mode">list</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">Add a shift code</p>
+            <p>Codes as written in the monthly roster file: working shifts with their hours and check time,
+                excused absences (vacation, sick leave), holidays and the day off used for empty cells.</p>
+        </field>
+    </record>
+
+    <!-- Roster -->
+    <record id="attendance_roster_view_list" model="ir.ui.view">
+        <field name="name">attendance.roster.list</field>
+        <field name="model">attendance.roster</field>
+        <field name="arch" type="xml">
+            <list editable="bottom"
+                  decoration-muted="kind == 'off'"
+                  decoration-info="kind in ('excused', 'holiday')">
+                <field name="date"/>
+                <field name="employee_id" widget="many2one_avatar_employee"/>
+                <field name="department_id" optional="show"/>
+                <field name="shift_type_id" options="{'no_create': True}"/>
+                <field name="kind" optional="hide"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="attendance_roster_view_search" model="ir.ui.view">
+        <field name="name">attendance.roster.search</field>
+        <field name="model">attendance.roster</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="employee_id"/>
+                <field name="department_id"/>
+                <field name="shift_type_id"/>
+                <filter name="this_month" string="This Month" date="date" default_period="month"/>
+                <separator/>
+                <filter name="working" string="Working shifts" domain="[('kind', '=', 'work')]"/>
+                <filter name="not_working" string="Absences and days off" domain="[('kind', '!=', 'work')]"/>
+                <group>
+                    <filter name="group_employee" string="Employee" context="{'group_by': 'employee_id'}"/>
+                    <filter name="group_shift" string="Shift" context="{'group_by': 'shift_type_id'}"/>
+                    <filter name="group_date" string="Date" context="{'group_by': 'date:day'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="attendance_roster_view_pivot" model="ir.ui.view">
+        <field name="name">attendance.roster.pivot</field>
+        <field name="model">attendance.roster</field>
+        <field name="arch" type="xml">
+            <pivot string="Shift Roster">
+                <field name="employee_id" type="row"/>
+                <field name="shift_type_id" type="col"/>
+            </pivot>
+        </field>
+    </record>
+
+    <record id="attendance_roster_action" model="ir.actions.act_window">
+        <field name="name">Shift Roster</field>
+        <field name="res_model">attendance.roster</field>
+        <field name="view_mode">list,pivot</field>
+        <field name="context">{'search_default_group_employee': 1}</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">No shift roster yet</p>
+            <p>Import the monthly roster Excel file. Employees with a roster day are checked against
+                their shift instead of the working schedule.</p>
+        </field>
+    </record>
+
+    <!-- Import wizard -->
+    <record id="attendance_roster_import_view_form" model="ir.ui.view">
+        <field name="name">attendance.roster.import.form</field>
+        <field name="model">attendance.roster.import</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="state" invisible="1"/>
+                <div invisible="state != 'upload'" class="text-muted mb-3">
+                    Excel file with the month in the title (e.g. "2026 spalis"), a header row with day numbers
+                    1–31 and one row per employee with shift codes. Empty cells are days off.
+                    Importing a month again replaces that month for the employees in the file.
+                </div>
+                <group>
+                    <field name="file" filename="filename" invisible="state != 'upload'"/>
+                    <field name="filename" invisible="1"/>
+                    <field name="period" invisible="state != 'preview'" required="state == 'preview'"
+                           help="Any day of the month the roster is for."/>
+                </group>
+                <field name="line_ids" invisible="state != 'preview'">
+                    <list editable="bottom" create="0" delete="1" decoration-danger="issue">
+                        <field name="row"/>
+                        <field name="name"/>
+                        <field name="employee_id" options="{'no_create': True}"/>
+                        <field name="codes"/>
+                        <field name="issue"/>
+                    </list>
+                </field>
+                <footer>
+                    <button name="action_preview" type="object" string="Preview" class="btn-primary"
+                            invisible="state != 'upload'"/>
+                    <button name="action_import" type="object" string="Import" class="btn-primary"
+                            invisible="state != 'preview'"/>
+                    <button name="action_back" type="object" string="Back" invisible="state != 'preview'"/>
+                    <button string="Cancel" special="cancel"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="attendance_roster_import_action" model="ir.actions.act_window">
+        <field name="name">Import Shift Roster</field>
+        <field name="res_model">attendance.roster.import</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+
+</odoo>

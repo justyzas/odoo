@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="hr_employee_view_form_unifi" model="ir.ui.view">
+        <field name="name">hr.employee.form.unifi.attendance</field>
+        <field name="model">hr.employee</field>
+        <field name="inherit_id" ref="hr.view_employee_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//group[@name='identification_group']" position="inside">
+                <field name="unifi_user_id" options="{'no_create': True}"
+                       groups="hr_unifi_attendance.group_unifi_attendance_manager"/>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="hr_employee_view_list_unifi" model="ir.ui.view">
+        <field name="name">hr.employee.list.unifi.attendance</field>
+        <field name="model">hr.employee</field>
+        <field name="inherit_id" ref="hr.view_employee_tree"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='department_id']" position="before">
+                <field name="unifi_today_status" widget="badge" optional="show"
+                       groups="hr_unifi_attendance.group_unifi_attendance_user"
+                       decoration-success="unifi_today_status == 'present'"
+                       decoration-danger="unifi_today_status == 'absent'"
+                       decoration-info="unifi_today_status == 'excused'"
+                       decoration-muted="unifi_today_status in ('holiday', 'non_working', 'pending')"/>
+                <field name="unifi_today_first_seen" string="Arrived" optional="show"
+                       groups="hr_unifi_attendance.group_unifi_attendance_user"/>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="unifi_employee_action" model="ir.actions.act_window">
+        <field name="name">Employees</field>
+        <field name="res_model">hr.employee</field>
+        <field name="view_mode">list,kanban,form</field>
+        <field name="view_ids" eval="[(5, 0, 0), (0, 0, {'view_mode': 'list', 'view_id': ref('hr.view_employee_tree')})]"/>
+        <field name="context">{'search_default_unifi_tracked': 1}</field>
+    </record>
+
+    <record id="hr_employee_view_search_unifi" model="ir.ui.view">
+        <field name="name">hr.employee.search.unifi.attendance</field>
+        <field name="model">hr.employee</field>
+        <field name="inherit_id" ref="hr.view_employee_filter"/>
+        <field name="arch" type="xml">
+            <xpath expr="//search" position="inside">
+                <separator/>
+                <filter name="unifi_present_today" string="Present today (UniFi)"
+                        domain="[('unifi_today_status', '=', 'present')]"
+                        groups="hr_unifi_attendance.group_unifi_attendance_user"/>
+                <filter name="unifi_absent_today" string="Absent today (UniFi)"
+                        domain="[('unifi_today_status', '=', 'absent')]"
+                        groups="hr_unifi_attendance.group_unifi_attendance_user"/>
+                <filter name="unifi_tracked" string="Tracked by UniFi" domain="[('unifi_user_id', '!=', False)]"
+                        groups="hr_unifi_attendance.group_unifi_attendance_user"/>
+                <filter name="unifi_unlinked" string="No UniFi user" domain="[('unifi_user_id', '=', False)]"
+                        groups="hr_unifi_attendance.group_unifi_attendance_user"/>
+            </xpath>
+        </field>
+    </record>
+
+</odoo>

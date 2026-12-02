@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <record id="config_alert_enabled" model="ir.config_parameter">
+            <field name="key">hr_unifi_attendance.alert_enabled</field>
+            <field name="value">True</field>
+        </record>
+
+        <record id="ir_cron_unifi_sync_events" model="ir.cron">
+            <field name="name">UniFi Attendance: Import Gate Events</field>
+            <field name="model_id" ref="model_unifi_event"/>
+            <field name="state">code</field>
+            <field name="code">model._cron_sync_events()</field>
+            <field name="interval_number">10</field>
+            <field name="interval_type">minutes</field>
+        </record>
+
+        <record id="ir_cron_unifi_morning_check" model="ir.cron">
+            <field name="name">UniFi Attendance: Morning Check</field>
+            <field name="model_id" ref="model_attendance_day"/>
+            <field name="state">code</field>
+            <field name="code">model._cron_morning_check()</field>
+            <field name="interval_number">15</field>
+            <field name="interval_type">minutes</field>
+        </record>
+    </data>
+</odoo>

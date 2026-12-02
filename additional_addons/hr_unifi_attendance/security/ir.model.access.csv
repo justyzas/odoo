@@ -1,0 +1,12 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_attendance_day_user,attendance.day user,model_attendance_day,group_unifi_attendance_user,1,0,0,0
+access_attendance_day_manager,attendance.day manager,model_attendance_day,group_unifi_attendance_manager,1,0,0,1
+access_attendance_exception_user,attendance.exception user,model_attendance_exception,group_unifi_attendance_user,1,1,1,1
+access_unifi_user_user,unifi.user user,model_unifi_user,group_unifi_attendance_user,1,0,0,0
+access_unifi_user_manager,unifi.user manager,model_unifi_user,group_unifi_attendance_manager,1,1,1,1
+access_unifi_event_manager,unifi.event manager,model_unifi_event,group_unifi_attendance_manager,1,0,0,1
+access_attendance_shift_type_user,attendance.shift.type user,model_attendance_shift_type,group_unifi_attendance_user,1,0,0,0
+access_attendance_shift_type_manager,attendance.shift.type manager,model_attendance_shift_type,group_unifi_attendance_manager,1,1,1,1
+access_attendance_roster_user,attendance.roster user,model_attendance_roster,group_unifi_attendance_user,1,1,1,1
+access_attendance_roster_import_user,attendance.roster.import user,model_attendance_roster_import,group_unifi_attendance_user,1,1,1,1
+access_attendance_roster_import_line_user,attendance.roster.import.line user,model_attendance_roster_import_line,group_unifi_attendance_user,1,1,1,1

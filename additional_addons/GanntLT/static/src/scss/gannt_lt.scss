@@ -1367,15 +1367,8 @@ div.gantt_tooltip {
     cursor: default !important;
 }
 
-/* Live task timer badge: uses native Bootstrap/Odoo badge classes (see task_timer_widget.xml) */
-.o_task_timer_badge {
-    font-size: inherit;
-    user-select: none;
-
-    .o_task_timer_dot {
-        font-size: 0.5rem;
-    }
-}
+/* Task form timer styles (.o_task_timer_badge, .o_gannt_lt_start_blocked) live in
+   components/task_timer_widget/task_timer_widget.scss: this file is only loaded with the timeline (lazy bundle). */
 
 @keyframes pulseTimerDot {
     0%, 100% { transform: scale(1); opacity: 1; }
@@ -1500,6 +1493,22 @@ div.gantt_tooltip {
     font-size: 11px;
     font-weight: 700;
     line-height: 16px;
+    vertical-align: middle;
+}
+
+/* Number of child MOs (sub-assemblies) nested under a parent MO */
+.tree_mo_children_badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background-color: #fed7aa;
+    color: #9a3412;
+    border-radius: 8px;
+    padding: 0 6px;
+    margin-right: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 15px;
     vertical-align: middle;
 }
 

@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+
+    <t t-name="hr_unifi_attendance.AttendanceMatrix">
+        <div class="o_action o_unifi_matrix h-100">
+            <Layout display="{ controlPanel: {} }">
+                <t t-set-slot="control-panel-create-button">
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <div class="btn-group">
+                            <button class="btn btn-secondary" t-on-click="() => this.shiftWeek(-1)" title="Previous week">
+                                <i class="oi oi-chevron-left"/>
+                            </button>
+                            <button class="btn btn-secondary" t-on-click="() => this.shiftWeek(0)">This week</button>
+                            <button class="btn btn-secondary" t-on-click="() => this.shiftWeek(1)" title="Next week">
+                                <i class="oi oi-chevron-right"/>
+                            </button>
+                        </div>
+                        <span class="fw-bold" t-out="title"/>
+                        <select class="form-select w-auto" t-on-change="onDepartmentChange">
+                            <option value="">All departments</option>
+                            <t t-foreach="state.data.departments" t-as="dep" t-key="dep.id">
+                                <option t-att-value="dep.id" t-att-selected="dep.id === state.departmentId" t-out="dep.name"/>
+                            </t>
+                        </select>
+                        <input class="form-control w-auto" type="search" placeholder="Search employee..."
+                               t-att-value="state.search" t-on-input="onSearchInput"/>
+                        <button t-if="state.data.can_manage" class="btn btn-secondary"
+                                t-att-disabled="state.recomputing" t-on-click="recompute"
+                                title="Rebuild this week from the imported UniFi events">
+                            <i class="fa fa-refresh me-1" t-att-class="{'fa-spin': state.recomputing}"/>Recompute
+                        </button>
+                    </div>
+                </t>
+
+                <div class="o_unifi_matrix_body p-3">
+                    <div class="d-flex flex-wrap gap-3 mb-2 small">
+                        <t t-foreach="Object.entries(statusInfo)" t-as="entry" t-key="entry[0]">
+                            <span>
+                                <span t-attf-class="o_unifi_cell_badge {{entry[1].cls}}" t-out="entry[1].label"/>
+                                <span class="ms-1" t-out="entry[1].title"/>
+                            </span>
+                        </t>
+                    </div>
+                    <div t-if="state.loading" class="text-muted">Loading...</div>
+                    <div t-elif="!rows.length" class="text-muted">
+                        No tracked employees. Link employees to UniFi users first.
+                    </div>
+                    <div t-else="" class="table-responsive">
+                        <table class="table table-sm table-bordered o_unifi_matrix_table">
+                            <thead>
+                                <tr>
+                                    <th class="o_unifi_name_col">Employee</th>
+                                    <th>Department</th>
+                                    <t t-foreach="columns" t-as="col" t-key="col.iso">
+                                        <th t-attf-class="text-center {{col.isWeekend ? 'o_unifi_weekend' : ''}} {{col.isToday ? 'o_unifi_today' : ''}}">
+                                            <div t-out="col.weekday"/>
+                                            <div class="small fw-normal" t-out="col.day"/>
+                                        </th>
+                                    </t>
+                                    <th class="text-center" title="Present / absent days">P / A</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <t t-foreach="rows" t-as="row" t-key="row.employee_id">
+                                    <tr>
+                                        <td class="o_unifi_name_col">
+                                            <a href="#" t-on-click.prevent="() => this.openEmployee(row)" t-out="row.name"/>
+                                        </td>
+                                        <td class="text-muted small" t-out="row.department"/>
+                                        <t t-foreach="columns" t-as="col" t-key="col.iso">
+                                            <t t-set="cell" t-value="row.cells[col.iso]"/>
+                                            <td t-attf-class="text-center o_unifi_cell {{col.isWeekend ? 'o_unifi_weekend' : ''}} {{col.isToday ? 'o_unifi_today' : ''}}"
+                                                t-att-title="cellTitle(row, col.iso)"
+                                                t-on-click="() => this.onCellClick(row, col.iso)">
+                                                <span t-if="cell and cell.status"
+                                                      t-attf-class="o_unifi_cell_badge {{statusInfo[cell.status].cls}}"
+                                                      t-out="cell.first or statusInfo[cell.status].label"/>
+                                                <div t-if="cell and cell.shift" class="o_unifi_shift" t-out="cell.shift"/>
+                                            </td>
+                                        </t>
+                                        <td class="text-center small text-nowrap">
+                                            <span class="text-success" t-out="row.totals.present or 0"/> /
+                                            <span class="text-danger" t-out="row.totals.absent or 0"/>
+                                        </td>
+                                    </tr>
+                                </t>
+                            </tbody>
+                            <tfoot>
+                                <tr class="fw-bold">
+                                    <td>Total</td>
+                                    <td/>
+                                    <t t-foreach="columns" t-as="col" t-key="col.iso">
+                                        <td class="text-center small text-nowrap">
+                                            <span class="text-success" t-out="dayTotals[col.iso].present"/> /
+                                            <span class="text-danger" t-out="dayTotals[col.iso].absent"/>
+                                        </td>
+                                    </t>
+                                    <td/>
+                                </tr>
+                            </tfoot>
+                        </table>
+                    </div>
+                </div>
+            </Layout>
+        </div>
+    </t>
+
+</templates>

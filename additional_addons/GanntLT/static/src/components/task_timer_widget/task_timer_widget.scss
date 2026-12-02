@@ -1,0 +1,22 @@
+// Task form / sub-task list timer styles. Loaded in web.assets_backend (always), unlike gannt_lt.scss
+// which is only loaded together with the timeline (web.assets_backend_lazy).
+
+/* Live task timer badge: uses native Bootstrap/Odoo badge classes (see task_timer_widget.xml) */
+.o_task_timer_badge {
+    font-size: inherit;
+    user-select: none;
+
+    .o_task_timer_dot {
+        font-size: 0.5rem;
+    }
+}
+
+/* Greyed-out "Pradėti" on a task blocked by an unfinished predecessor. Hover shows the tooltip;
+   a click only explains which predecessors block it (server-side UserError), it never starts work. */
+.o_form_statusbar .btn.disabled.o_gannt_lt_start_blocked,
+.o_list_renderer .btn.disabled.o_gannt_lt_start_blocked,
+.btn.disabled.o_gannt_lt_start_blocked {
+    pointer-events: auto;
+    cursor: not-allowed;
+    opacity: 0.55;
+}

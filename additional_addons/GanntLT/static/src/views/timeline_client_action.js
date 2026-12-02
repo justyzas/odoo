@@ -1706,7 +1706,15 @@ export class GanntLTAction extends Component {
         g.config.row_height = 52;
         g.config.bar_height = 34;
         g.config.grid_resize = true;
-        g.config.grid_width = 440;
+        // Sidebar width follows the screen: 440px on desktop, narrower on tablets / phones so the chart
+        // keeps at least ~60% of the width (the user can still drag the sidebar wider).
+        const viewportW = window.innerWidth || 1280;
+        const sidebarLayout = viewportW < 600
+            ? { grid: 220, text: 160, assignees: 60 }
+            : viewportW < 1100
+                ? { grid: 320, text: 210, assignees: 110 }
+                : { grid: 440, text: 290, assignees: 150 };
+        g.config.grid_width = sidebarLayout.grid;
         g.config.start_on_monday = true;
         g.config.open_tree_init = false;
         g.config.fit_tasks = false;
@@ -1738,7 +1746,7 @@ export class GanntLTAction extends Component {
                 name: "text",
                 label: _t("Užduotis / Task"),
                 tree: true,
-                width: 290,
+                width: sidebarLayout.text,
                 resize: true,
                 template: (task) => {
                     if (task.is_project) {
@@ -1780,11 +1788,20 @@ export class GanntLTAction extends Component {
                         return `${fireIcon}<i class="${icon} me-1" title="${_t("Pirkimo užsakymas")}"></i>${escapeHtml(task.text)}`;
                     }
                     if (task.is_mo) {
-                        const fireIcon = task.is_overdue_past ? `<span class="tree_fire_badge" title="${_t("Gamybos užsakymas vėluoja: terminas praeityje, bet gamyba nebaigta")}"><i class="fa fa-fire text-white"></i></span>` : "";
+                        let fireIcon = "";
+                        if (task.is_overdue_past) {
+                            fireIcon = `<span class="tree_fire_badge" title="${_t("Gamybos užsakymas vėluoja: terminas praeityje, bet gamyba nebaigta")}"><i class="fa fa-fire text-white"></i></span>`;
+                        } else if (task.has_overdue_children) {
+                            fireIcon = `<span class="tree_fire_badge" title="${_t("Vėluoja sudėtinis gamybos užsakymas (sub-MO)")}: ${task.mo_overdue_child_count}"><i class="fa fa-fire text-white"></i></span>`;
+                        }
                         const icon = (task.is_done || task.state === "done")
                             ? "fa fa-check-circle text-success"
                             : "fa fa-cogs text-warning";
-                        return `${fireIcon}<i class="${icon} me-1" title="${_t("Gamybos užsakymas")}"></i>${escapeHtml(task.text)}`;
+                        const childBadge = task.mo_descendant_count > 0
+                            ? `<span class="tree_mo_children_badge" title="${_t("Sudėtiniai gamybos užsakymai (sub-MO)")}: ${task.mo_descendant_count}">${task.mo_descendant_count}</span>`
+                            : "";
+                        // Badge goes before the name so a truncated (ellipsis) name never hides it
+                        return `${fireIcon}<i class="${icon} me-1" title="${_t("Gamybos užsakymas")}"></i>${childBadge}${escapeHtml(task.text)}`;
                     }
                     if (task.is_delivery) {
                         const fireIcon = task.is_overdue_past ? `<span class="tree_fire_badge" title="${_t("Pristatymas vėluoja: terminas praeityje, bet nebaigta")}"><i class="fa fa-fire text-white"></i></span>` : "";
@@ -1837,7 +1854,7 @@ export class GanntLTAction extends Component {
                 name: "assignees",
                 label: _t("Atsakingas"),
                 align: "left",
-                width: 150,
+                width: sidebarLayout.assignees,
                 resize: true,
                 template: (task) => {
                     if (task.assignee_avatars && task.assignee_avatars.length) {
@@ -1963,7 +1980,7 @@ export class GanntLTAction extends Component {
                 if (isNaN(dlDate.getTime())) dlDate = null;
                 if (dlDate) {
                     const dlFormatted = g.templates.tooltip_date_format(dlDate);
-                    const dlLabel = task.delay_kind === "timer" ? "Dabar (laikmatis veikia):" : "Terminas / faktinė pabaiga:";
+                    const dlLabel = task.delay_kind === "timer" ? "Dabar (laikmatis veikia):" : "Atlikta (faktinė pabaiga):";
                     deadlineHtml += `<div class="tooltip_row tooltip_deadline_row"><span class="tooltip_label">${dlLabel}</span> <span class="tooltip_val">${dlFormatted}</span></div>`;
                 }
             } else if (task.date_deadline) {
@@ -1971,8 +1988,10 @@ export class GanntLTAction extends Component {
                 if (!isNaN(d.getTime())) {
                     dlDate = d;
                     const sameAsPlannedEnd = effEnd && Math.abs(d.getTime() - effEnd.getTime()) < 60000;
-                    if (!task.is_po && !task.is_mo && !task.is_delivery && !sameAsPlannedEnd) {
-                        deadlineHtml += `<div class="tooltip_row tooltip_deadline_row"><span class="tooltip_label">Terminas:</span> <span class="tooltip_val">${g.templates.tooltip_date_format(d)}</span></div>`;
+                    // Deadline = Atlikta finish stamp (tasks / projects / milestones); the early-finish row covers it.
+                    const shownAsEarly = task.has_early_finish && task.early_minutes > 0;
+                    if (!task.is_po && !task.is_mo && !task.is_delivery && task.is_done && !sameAsPlannedEnd && !shownAsEarly) {
+                        deadlineHtml += `<div class="tooltip_row tooltip_deadline_row"><span class="tooltip_label">Atlikta:</span> <span class="tooltip_val">${g.templates.tooltip_date_format(d)}</span></div>`;
                     }
                 }
             }
@@ -1989,7 +2008,7 @@ export class GanntLTAction extends Component {
                 if (task.actual_finish_date) {
                     const actD = task.actual_finish_date instanceof Date ? task.actual_finish_date : new Date(String(task.actual_finish_date).replace(/-/g, "/"));
                     if (!isNaN(actD.getTime())) {
-                        deadlineHtml += `<div class="tooltip_row tooltip_early_row"><span class="tooltip_label">Faktinė pabaiga:</span> <span class="tooltip_val">${g.templates.tooltip_date_format(actD)}</span></div>`;
+                        deadlineHtml += `<div class="tooltip_row tooltip_early_row"><span class="tooltip_label">Atlikta (faktinė pabaiga):</span> <span class="tooltip_val">${g.templates.tooltip_date_format(actD)}</span></div>`;
                     }
                 }
                 const earlyStr = `-${formatDurationMinutes(task.early_minutes)}`;
@@ -2026,7 +2045,8 @@ export class GanntLTAction extends Component {
                         return `<span style="color: #16a34a; font-weight: 700;"><i class="fa fa-check-circle text-success me-1"></i>Užbaigtas (Complete)</span>`;
                     }
                     if (t.state === "03_approved") {
-                        return `<span style="color: #059669; font-weight: 700;"><i class="fa fa-circle text-success me-1"></i>Patvirtinta</span>`;
+                        const label = t.all_tasks_done ? "Visos užduotys atliktos – laukia užbaigimo (Complete)" : "Patvirtinta";
+                        return `<span style="color: #059669; font-weight: 700;"><i class="fa fa-circle text-success me-1"></i>${label}</span>`;
                     }
                     if (t.state === "02_changes_requested") {
                         return `<span style="color: #d97706; font-weight: 700;"><i class="fa fa-exclamation-triangle text-warning me-1"></i>Koregavimas</span>`;
@@ -2148,6 +2168,9 @@ export class GanntLTAction extends Component {
                         <div class="tooltip_row"><span class="tooltip_label">Projektas:</span> <span class="tooltip_val">${escapeHtml(task.project_name || "-")}</span></div>
                         <div class="tooltip_row"><span class="tooltip_label">Gamybos pradžia:</span> <span class="tooltip_val">${startStr}</span></div>
                         <div class="tooltip_row"><span class="tooltip_label">Gamybos pabaiga:</span> <span class="tooltip_val">${endStr}</span></div>
+                        ${task.mo_parent_name ? `<div class="tooltip_row"><span class="tooltip_label">Tėvinis MO:</span> <span class="tooltip_val">${escapeHtml(task.mo_parent_name)}</span></div>` : ""}
+                        ${task.also_needed_by && task.also_needed_by.length ? `<div class="tooltip_row"><span class="tooltip_label">Taip pat reikalinga:</span> <span class="tooltip_val">${escapeHtml(task.also_needed_by.join(", "))}</span></div>` : ""}
+                        ${task.mo_descendant_count > 0 ? `<div class="tooltip_row"><span class="tooltip_label">Sudėtiniai MO:</span> <span class="tooltip_val">${task.mo_descendant_count}${task.mo_overdue_child_count > 0 ? ` <span class="text-danger fw-bold">(${task.mo_overdue_child_count} vėluoja)</span>` : ""}</span></div>` : ""}
                         ${deadlineHtml}
                         ${task.assignees ? `<div class="tooltip_row"><span class="tooltip_label">Atsakingas:</span> <span class="tooltip_val">${escapeHtml(task.assignees)}</span></div>` : ""}
                     </div>
@@ -3856,31 +3879,7 @@ export class GanntLTAction extends Component {
         // Double-click to open Odoo Task Form Dialog, Milestone Dialog, Project Dialog, PO, MO, or Delivery Dialog
         this.eventIds.push(g.attachEvent("onTaskDblClick", (id) => {
             const task = g.getTask(id);
-            if (!task) return false;
-            if (task.is_group) {
-                return false;
-            }
-            if (task.is_po) {
-                this.openPoFormDialog(task.odoo_id);
-                return false;
-            }
-            if (task.is_mo) {
-                this.openMoFormDialog(task.odoo_id);
-                return false;
-            }
-            if (task.is_delivery) {
-                this.openDeliveryFormDialog(task.odoo_id);
-                return false;
-            }
-            if (task.is_project) {
-                this.openProjectFormDialog(task.odoo_id);
-                return false;
-            }
-            if (task.is_milestone) {
-                this.openMilestoneFormDialog(task.odoo_id);
-                return false;
-            }
-            this.openTaskFormDialog(task.odoo_id);
+            if (task) this.openRecordForItem(task);
             return false;
         }));
 
@@ -3991,14 +3990,7 @@ export class GanntLTAction extends Component {
 
                 const taskId = gridRow.getAttribute("task_id");
                 if (taskId && g.isTaskExists(taskId)) {
-                    const task = g.getTask(taskId);
-                    if (task.is_project) {
-                        this.openProjectFormDialog(task.odoo_id);
-                    } else if (task.is_milestone) {
-                        this.openMilestoneFormDialog(task.odoo_id);
-                    } else {
-                        this.openTaskFormDialog(task.odoo_id);
-                    }
+                    this.openRecordForItem(g.getTask(taskId));
                 }
             };
             this.ganttElement.el.addEventListener("dblclick", this.onGridDblClickHandler);
@@ -4681,6 +4673,26 @@ export class GanntLTAction extends Component {
         if (task.is_project) return { resModel: "project.project", resId: task.odoo_id };
         if (task.is_milestone) return { resModel: "project.milestone", resId: task.odoo_id };
         return { resModel: "project.task", resId: task.odoo_id };
+    }
+
+    /**
+     * Single router for double-click (bar or sidebar row): opens the record of the right model.
+     * Section / standalone group rows have no record and open nothing. A second call for the same
+     * row within 600 ms (both dblclick listeners firing) is ignored, so only one action is pushed.
+     */
+    openRecordForItem(task) {
+        if (!task || task.is_group || !task.odoo_id) return;
+        const now = Date.now();
+        if (this._lastOpenedItem && this._lastOpenedItem.id === task.id && now - this._lastOpenedItem.at < 600) {
+            return;
+        }
+        this._lastOpenedItem = { id: task.id, at: now };
+        if (task.is_po) return this.openPoFormDialog(task.odoo_id);
+        if (task.is_mo) return this.openMoFormDialog(task.odoo_id);
+        if (task.is_delivery) return this.openDeliveryFormDialog(task.odoo_id);
+        if (task.is_project) return this.openProjectFormDialog(task.odoo_id);
+        if (task.is_milestone) return this.openMilestoneFormDialog(task.odoo_id);
+        return this.openTaskFormDialog(task.odoo_id);
     }
 
     /**

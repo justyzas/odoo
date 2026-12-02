@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, time, date
-from odoo import api, fields, models, _
+from odoo import SUPERUSER_ID, api, fields, models, _
 from odoo.exceptions import ValidationError, AccessError, UserError
 from odoo.tools.sql import column_exists, create_column
 from odoo.tools.misc import format_datetime
@@ -38,6 +38,19 @@ _TIMER_STATE_FIELDS = (
     "last_pause_reason",
     "last_pause_date",
 )
+
+
+def gannt_lt_migration_once(cr, key):
+    """Returns True (and marks the key) the first time a one-shot data migration runs on this database."""
+    cr.execute("SELECT 1 FROM ir_config_parameter WHERE key = %s", (key,))
+    if cr.fetchone():
+        return False
+    cr.execute("""
+        INSERT INTO ir_config_parameter (key, value, create_date, write_date)
+        VALUES (%s, 'done', (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'))
+        ON CONFLICT (key) DO NOTHING
+    """, (key,))
+    return True
 
 
 def _parse_int_id(raw_id, prefix=None):
@@ -285,6 +298,32 @@ def calculate_lithuanian_working_hours(start_dt, end_dt, holidays_cache=None):
     return float(round(total_hours, 2))
 
 
+def working_seconds_by_day(start_loc, end_loc):
+    """
+    Exact working seconds of the local interval [start_loc, end_loc), split per local day:
+    weekdays only, Lithuanian holidays excluded, 08:00-17:00 minus lunch 12:45-13:45.
+    Returns {date: seconds} (days without working time are omitted).
+    """
+    res = {}
+    if not start_loc or not end_loc or end_loc <= start_loc:
+        return res
+    day = start_loc.date()
+    while day <= end_loc.date():
+        if day.weekday() < 5 and day not in _get_cached_lithuanian_holidays(day.year):
+            a = max(start_loc, datetime.combine(day, time(8, 0, 0)))
+            b = min(end_loc, datetime.combine(day, time(17, 0, 0)))
+            if b > a:
+                sec = (b - a).total_seconds()
+                ls = max(a, datetime.combine(day, time(12, 45, 0)))
+                le = min(b, datetime.combine(day, time(13, 45, 0)))
+                if le > ls:
+                    sec -= (le - ls).total_seconds()
+                if sec > 0:
+                    res[day] = int(sec)
+        day += timedelta(days=1)
+    return res
+
+
 class ProjectTask(models.Model):
     _inherit = "project.task"
 
@@ -321,8 +360,8 @@ class ProjectTask(models.Model):
         copy=False,
         default=False,
         index=True,
-        help="The deadline was written by the system because work went past the planned end. "
-             "The system may update or clear it; a user typed deadline is never erased.",
+        help="The deadline is the real finish moment: the system stamps it when the task becomes Atlikta (Done) "
+             "and clears it when the task leaves Atlikta. False only when a Can Edit user corrected the stamp.",
     )
     actual_finish_date = fields.Datetime(
         string="Faktinė pabaigos data / Actual Finish Date",
@@ -348,6 +387,16 @@ class ProjectTask(models.Model):
         string="Can Edit GanntLT Dates",
     )
 
+    can_edit_deadline = fields.Boolean(
+        compute="_compute_can_edit_deadline",
+        string="Can Edit Deadline Stamp",
+    )
+    is_dependency_blocked = fields.Boolean(
+        compute="_compute_is_dependency_blocked",
+        string="Užblokuota (laukiama ankstesnių užduočių)",
+        help="An unfinished predecessor blocks this task: the work timer (Pradėti) is greyed out.",
+    )
+
     @api.depends_context("uid")
     def _compute_can_edit_gannt_dates(self):
         # Non-Gantt users (GanntLT = No) keep standard Odoo editability on task forms;
@@ -355,6 +404,35 @@ class ProjectTask(models.Model):
         can_edit = self._has_edit_rights() or not self._has_view_rights()
         for rec in self:
             rec.can_edit_gannt_dates = can_edit
+
+    @api.depends_context("uid")
+    def _compute_can_edit_deadline(self):
+        # The deadline is the Atlikta stamp: only GanntLT Can Edit may correct it (and only on Atlikta tasks).
+        can_edit = self._has_edit_rights()
+        for rec in self:
+            rec.can_edit_deadline = can_edit
+
+    def _gannt_lt_apply_deadline_guard(self, vals):
+        """
+        Untrusted writes of date_deadline (form, RPC, imports, other modules):
+          * task not Atlikta (after this write) -> the value is a plan, not a finish stamp: it becomes the
+            planned end when the task has none, and the deadline itself is dropped;
+          * task Atlikta -> only GanntLT Can Edit may correct the stamp.
+        Returns the records that must still receive the deadline (Atlikta ones).
+        """
+        new_dl = vals.get("date_deadline")
+        done_recs = self.filtered(lambda r: vals.get("state", r.state) == "1_done")
+        if done_recs and not self._has_edit_rights():
+            raise AccessError(_("Terminą (faktinę pabaigą) gali taisyti tik „GanntLT: Can Edit“ vartotojas."))
+        open_recs = self - done_recs
+        if open_recs and new_dl and "planned_date_end" not in vals:
+            dl_dt = fields.Datetime.to_datetime(new_dl) if isinstance(new_dl, (str, date)) else new_dl
+            no_end = open_recs.filtered(
+                lambda r: not r.planned_date_end and (not r.planned_date_start or not dl_dt or r.planned_date_start <= dl_dt)
+            )
+            if no_end:
+                no_end.write({"planned_date_end": new_dl})
+        return done_recs
 
     # --- Exclusive Multi-User Concurrency Lock & Paused State ---
     active_user_id = fields.Many2one(
@@ -519,7 +597,7 @@ class ProjectTask(models.Model):
                 WHERE p.id = sub.parent_id
                   AND (p.planned_date_end IS DISTINCT FROM sub.max_end OR p.planned_date_start IS DISTINCT FROM sub.min_start)
             """)
-        # NOTE: date_deadline is user data and must never be wiped automatically.
+        # NOTE: date_deadline is the Atlikta (Done) finish stamp; planning lives in planned_date_start / planned_date_end.
         flags_new = not column_exists(cr, "project_task", "plan_is_auto")
         res = super()._auto_init()
         if flags_new:
@@ -565,41 +643,6 @@ class ProjectTask(models.Model):
                   AND p.planned_date_end IS NOT NULL;
             """)
 
-        cr.execute("""
-            SELECT 1
-            FROM project_task
-            WHERE deadline_is_auto = TRUE
-              AND (first_timer_start IS NULL)
-              AND (state IS NULL OR state NOT IN ('03_approved', '1_done', '02_changes_requested'))
-              AND planned_date_end IS NOT NULL
-              AND (
-                NOT EXISTS (
-                  SELECT 1 FROM project_task child
-                  WHERE child.parent_id = project_task.id
-                    AND child.active = TRUE
-                    AND COALESCE(child.date_deadline, child.planned_date_end) > project_task.planned_date_end
-                )
-              )
-            LIMIT 1
-        """)
-        if cr.fetchone():
-            cr.execute("""
-                UPDATE project_task
-                SET date_deadline = NULL,
-                    deadline_is_auto = FALSE
-                WHERE deadline_is_auto = TRUE
-                  AND (first_timer_start IS NULL)
-                  AND (state IS NULL OR state NOT IN ('03_approved', '1_done', '02_changes_requested'))
-                  AND planned_date_end IS NOT NULL
-                  AND (
-                    NOT EXISTS (
-                      SELECT 1 FROM project_task child
-                      WHERE child.parent_id = project_task.id
-                        AND child.active = TRUE
-                        AND COALESCE(child.date_deadline, child.planned_date_end) > project_task.planned_date_end
-                    )
-                  );
-            """)
         if not column_exists(cr, "project_task", "actual_finish_date"):
             create_column(cr, "project_task", "actual_finish_date", "timestamp")
             cr.execute("""
@@ -630,6 +673,29 @@ class ProjectTask(models.Model):
             create_column(cr, "project_task", "last_pause_reason", "varchar")
         if not column_exists(cr, "project_task", "last_pause_date"):
             create_column(cr, "project_task", "last_pause_date", "timestamp")
+        if gannt_lt_migration_once(cr, "GanntLT.deadline_stamp_v1.task"):
+            # Deadline = Atlikta finish stamp. A deadline on an unfinished task was a plan: it becomes the
+            # planned end (when missing) and is cleared. Atlikta tasks get their real finish moment.
+            cr.execute("""
+                UPDATE project_task
+                SET planned_date_end = date_deadline
+                WHERE date_deadline IS NOT NULL
+                  AND (state IS NULL OR state <> '1_done')
+                  AND planned_date_end IS NULL
+                  AND (planned_date_start IS NULL OR planned_date_start <= date_deadline)
+            """)
+            cr.execute("""
+                UPDATE project_task
+                SET date_deadline = NULL, deadline_is_auto = FALSE
+                WHERE date_deadline IS NOT NULL AND (state IS NULL OR state <> '1_done')
+            """)
+            cr.execute("""
+                UPDATE project_task
+                SET date_deadline = COALESCE(date_end, actual_finish_date), deadline_is_auto = TRUE
+                WHERE state = '1_done'
+                  AND COALESCE(date_end, actual_finish_date) IS NOT NULL
+                  AND (date_deadline IS NULL OR deadline_is_auto IS NOT TRUE)
+            """)
         return res
 
     timer_start = fields.Datetime("Laikmačio pradžia / Timer Start", readonly=True, copy=False)
@@ -701,6 +767,51 @@ class ProjectTask(models.Model):
         if self.is_timer_running:
             return False
 
+        # Blocked by an unfinished predecessor: no work may start (the button is greyed out too).
+        blockers = self._gannt_lt_blocking_tasks()
+        if blockers:
+            raise UserError(
+                _("Užduotis „%s“ užblokuota: laukiama, kol bus užbaigta(-os): %s.")
+                % (self.name, ", ".join("„%s“" % n for n in blockers.mapped("name")))
+            )
+        # Work time must land in timesheets: the worker needs an employee record.
+        if (
+            self.env.uid != SUPERUSER_ID  # technical OdooBot automation is exempt
+            and self._gannt_lt_books_timesheets()
+            and "hr.employee" in self.env
+            and not self._gannt_lt_timer_employee(self.env.user)
+        ):
+            raise UserError(
+                _("Vartotojas „%s“ neturi darbuotojo kortelės (Employee), todėl darbo laiko apskaita negalima. "
+                  "Kreipkitės į administratorių.") % self.env.user.name
+            )
+
+        # One worker = one task at a time. If another timer of this user still runs, the worker must first
+        # explain why it is paused: open the pause wizard for that task; confirming it pauses the old task
+        # and then starts this one (next_task_id). Cancelling changes nothing.
+        others = self.sudo().search([
+            ("is_timer_running", "=", True),
+            ("active_user_id", "=", self.env.uid),
+            ("id", "!=", self.id),
+        ]).sudo(False)
+        for other in others:
+            if other.has_access("write"):
+                return {
+                    "name": _("Pristabdyti ankstesnę užduotį / Pause previous task"),
+                    "type": "ir.actions.act_window",
+                    "res_model": "project.task.pause.wizard",
+                    "view_mode": "form",
+                    "target": "new",
+                    "context": {
+                        "default_task_id": other.id,
+                        "default_timer_start": other.timer_start or fields.Datetime.now(),
+                        "default_next_task_id": self.id,
+                    },
+                }
+            # The worker's own running timer on a task they can no longer access: stop it with a system reason.
+            other.sudo()._gannt_lt_do_pause(
+                _("Automatiškai pristabdyta: pradėta užduotis „%s“") % self.name, auto=True)
+
         self._ensure_inherited_plan()
         now = fields.Datetime.now()
         eff_sec = int(round((self.effective_hours or 0.0) * 3600))
@@ -732,8 +843,11 @@ class ProjectTask(models.Model):
 
         if self.state in ("02_changes_requested", "04_waiting_normal", "draft"):
             vals["state"] = "01_in_progress"
+        if "planned_date_start" in vals and "allocated_hours" not in vals and self.allocated_hours:
+            vals["allocated_hours"] = self.allocated_hours  # restarting must not rewrite the planned hours
         self.with_context(
             gannt_auto_plan=True,
+            gannt_timer_system=True,
             mail_notrack=True,
             _gannt_lt_trusted_token=_TRUSTED_CONTEXT_TOKEN,
         ).write(vals)
@@ -772,6 +886,130 @@ class ProjectTask(models.Model):
             },
         }
 
+    def _gannt_lt_timer_employee(self, user):
+        """The employee whose timesheet receives the timer time of `user` (company-aware), or False."""
+        self.ensure_one()
+        if "hr.employee" not in self.env:
+            return False
+        emp = False
+        if user == self.env.user:
+            try:
+                emp = user.employee_id
+            except AccessError:
+                emp = False
+        if not emp:
+            emp_domain = [("user_id", "=", user.id)]
+            if self.company_id:
+                emp_domain.append(("company_id", "in", [False, self.company_id.id]))
+            emp = self.env["hr.employee"].sudo().search(emp_domain, limit=1)
+        return emp
+
+    def _gannt_lt_books_timesheets(self):
+        self.ensure_one()
+        return bool(
+            self.project_id
+            and getattr(self.project_id, "allow_timesheets", True)
+            and "account.analytic.line" in self.env
+        )
+
+    def _gannt_lt_log_timer_session(self, now, label):
+        """
+        Books the running timer session (timer_start -> now) of the active worker. Only WORKING time counts
+        (08:00-17:00, lunch 12:45-13:45, weekdays, Lithuanian holidays excluded - see working_seconds_by_day),
+        so a forgotten timer over a night / weekend never books those hours. One timesheet line per day,
+        each rounded UP to whole minutes. Returns the counted working seconds (0 if the timer is not running).
+        Used by Baigti, Pause, and any status change / cancel that stops a running timer.
+        """
+        self.ensure_one()
+        if not (self.is_timer_running and self.timer_start):
+            return 0
+        user_tz = get_user_tz(self.env)
+        start_loc = utc_to_local_dt(self.env, self.timer_start, user_tz=user_tz)
+        end_loc = utc_to_local_dt(self.env, now, user_tz=user_tz)
+        per_day = working_seconds_by_day(start_loc, end_loc)
+        worked_sec = sum(per_day.values())
+        wall_sec = max(0, int((now - self.timer_start).total_seconds()))
+
+        active_worker = self.active_user_id or self.env.user
+        emp = self._gannt_lt_timer_employee(active_worker)
+        if per_day and emp and self._gannt_lt_books_timesheets():
+            company = self.company_id or emp.company_id or self.env.company
+            line_vals = []
+            for day, sec in sorted(per_day.items()):
+                line_vals.append({
+                    "name": label,
+                    "task_id": self.id,
+                    "project_id": self.project_id.id,
+                    "employee_id": emp.id,
+                    "user_id": active_worker.id,
+                    "company_id": company.id if company else False,
+                    "date": day,
+                    "unit_amount": max(1, int(math.ceil(sec / 60.0 - 1e-9))) / 60.0,
+                })
+            self.env["account.analytic.line"].with_context(mail_notrack=True).create(line_vals)
+        skipped = wall_sec - worked_sec
+        if skipped >= 60:
+            self.message_post(
+                body=_("Laikas už darbo valandų (I–V 08:00–17:00, be pietų) neįskaitytas: %s. Įskaityta: %s.")
+                % (format_duration_minutes(skipped // 60), format_duration_minutes(int(math.ceil(worked_sec / 60.0)))),
+                subtype_xmlid="mail.mt_note",
+            )
+        return worked_sec
+
+    def _gannt_lt_do_pause(self, reason, auto=False):
+        """Pauses the running timer: books the session, posts the chatter line, writes the R1 plan."""
+        self.ensure_one()
+        if not self.is_timer_running:
+            return False
+        now = fields.Datetime.now()
+        eff_sec = int(round((self.effective_hours or 0.0) * 3600))
+        cur_total_sec = max(self.timer_total_seconds or 0, eff_sec)
+        reason_clean = " ".join((reason or "").splitlines()).strip()
+        worked = self._gannt_lt_log_timer_session(now, reason_clean or _("Pristabdyta (Paused)"))
+        new_total_sec = cur_total_sec + worked
+        active_worker = self.active_user_id or self.env.user
+
+        time_str = format_user_datetime(self.env, now, "yyyy.MM.dd -HH:mm")
+        self.message_post(
+            body=("%s Pristabdyta %s %s" % (self.env.user.name, time_str, reason_clean)).strip(),
+            subtype_xmlid="mail.mt_note",
+        )
+        pause_vals = {
+            "is_timer_running": False,
+            "timer_start": False,
+            "timer_total_seconds": new_total_sec,
+            "is_paused": True,
+            "last_pause_reason": reason_clean or _("Pristabdyta"),
+            "last_pause_date": now,
+            "active_user_id": active_worker.id,
+        }
+        stop_vals, _info = self._work_stop_vals(now, new_total_sec, finished=False)
+        pause_vals.update(stop_vals)
+        self.with_context(
+            gannt_auto_plan=True,
+            gannt_timer_system=True,
+            mail_notrack=True,
+            _gannt_lt_trusted_token=_TRUSTED_CONTEXT_TOKEN,
+        ).write(pause_vals)
+        self.with_context(mail_notrack=True, _gannt_lt_trusted_token=_TRUSTED_CONTEXT_TOKEN)._propagate_deadline_upward()
+        return True
+
+    def _gannt_lt_blocking_tasks(self):
+        """Unfinished predecessors that block work on this task (also the parent's, while the parent is open).
+        Patvirtinta / Atlikta / Atšaukta predecessors do not block."""
+        self.ensure_one()
+        free_states = ("03_approved", "1_done", "1_canceled")
+        rec = self.sudo()
+        blockers = rec.depend_on_ids.filtered(lambda d: d.active and d.state not in free_states)
+        if not blockers and rec.parent_id and rec.parent_id.state not in ("03_approved", "1_done"):
+            blockers = rec.parent_id.depend_on_ids.filtered(lambda d: d.active and d.state not in free_states)
+        return blockers
+
+    @api.depends("depend_on_ids.state", "parent_id.state", "parent_id.depend_on_ids.state")
+    def _compute_is_dependency_blocked(self):
+        for rec in self:
+            rec.is_dependency_blocked = bool(rec.id) and bool(rec._gannt_lt_blocking_tasks())
+
     def action_timer_finish(self, force_now=None):
         self.ensure_one()
         self._check_gannt_lt_timer_access()
@@ -798,6 +1036,15 @@ class ProjectTask(models.Model):
             return False
         if self.state in ("03_approved", "1_done") and not self.is_timer_running:
             return True
+        # A blocked task that is not being worked on cannot be reported done (Baigti greyed out).
+        # A running timer (predecessor reopened mid-work) may still be finished so the work is not lost.
+        if not self.is_timer_running:
+            blockers = self._gannt_lt_blocking_tasks()
+            if blockers:
+                raise UserError(
+                    _("Užduotis „%s“ užblokuota: negalima baigti, kol nebus užbaigta(-os): %s.")
+                    % (self.name, ", ".join("„%s“" % n for n in blockers.mapped("name")))
+                )
         now = force_now or fields.Datetime.now()
         user_name = self.env.user.name
 
@@ -806,35 +1053,7 @@ class ProjectTask(models.Model):
 
         # 1. If timer was running, register the elapsed time to Timesheets and accumulate seconds
         if self.is_timer_running and self.timer_start:
-            diff_sec = max(0, int((now - self.timer_start).total_seconds()))
-            cur_total_sec += diff_sec
-            elapsed_min = max(1, int(math.ceil(diff_sec / 60.0 - 1e-9)))
-            elapsed_hours = elapsed_min / 60.0
-            active_worker = self.active_user_id or self.env.user
-            emp = False
-            if active_worker == self.env.user:
-                try:
-                    emp = active_worker.employee_id
-                except AccessError:
-                    emp = False
-            if not emp and "hr.employee" in self.env:
-                emp_domain = [("user_id", "=", active_worker.id)]
-                if self.company_id:
-                    emp_domain.append(("company_id", "in", [False, self.company_id.id]))
-                emp = self.env["hr.employee"].sudo().search(emp_domain, limit=1)
-
-            company = self.company_id or (emp and emp.company_id) or self.env.company
-            if self.project_id and getattr(self.project_id, "allow_timesheets", True) and "account.analytic.line" in self.env and elapsed_hours > 0 and emp:
-                self.env["account.analytic.line"].with_context(mail_notrack=True).create({
-                    "name": _("Darbas baigtas (Finish)"),
-                    "task_id": self.id,
-                    "project_id": self.project_id.id,
-                    "employee_id": emp.id,
-                    "user_id": active_worker.id,
-                    "company_id": company.id if company else False,
-                    "date": fields.Date.context_today(self),
-                    "unit_amount": elapsed_hours,
-                })
+            cur_total_sec += self._gannt_lt_log_timer_session(now, _("Darbas baigtas (Finish)"))
 
         vals = {
             "is_timer_running": False,
@@ -903,16 +1122,16 @@ class ProjectTask(models.Model):
             end = start + whole minutes up to now (always rounded UP, min 1 min). Never a red tail.
             If reopened via Changes Requested and finished again later, end updates to the new current time.
         R2  established plan (manual or inherited from a scheduled parent) -> the plan is untouched.
-            If completed past the planned end, deadline = planned end + overrun minutes (rounded UP, min 1 min)
-            flagged auto; the timeline draws the red tail planned end -> deadline.
+
+        The deadline is NOT written here: it is the Atlikta (Done) finish stamp, written only when the task
+        becomes '1_done' (see write()). Overrun while working is shown live (overdue tail / timer tail).
 
         Returns (vals, info).
         """
         self.ensure_one()
         self._ensure_inherited_plan()
         vals = {}
-        info = {"mode": "auto", "late_min": 0, "early_min": 0, "plan_minutes": 0, "planned_end": self.planned_date_end,
-                "extended_manual": False, "old_deadline": self.date_deadline}
+        info = {"mode": "auto", "late_min": 0, "early_min": 0, "plan_minutes": 0, "planned_end": self.planned_date_end}
         has_established_plan = bool(self.planned_date_start and self.planned_date_end) and (
             not self.plan_is_auto or bool(self.child_ids)
         )
@@ -939,9 +1158,10 @@ class ProjectTask(models.Model):
                         utc_to_local_dt(self.env, vals["planned_date_end"], user_tz=user_tz),
                     )
                     vals["allocated_hours"] = w_h if w_h > 0 else round(minutes / 60.0, 2)
-            if self.deadline_is_auto and self.date_deadline:
-                vals["date_deadline"] = False
-                vals["deadline_is_auto"] = False
+            elif total_sec and total_sec > 0:
+                # R1 plan follows the real work: on Pause the planned hours = time worked so far
+                # (not the working hours of the whole calendar span since the first start).
+                vals["allocated_hours"] = max(1, int(math.ceil(total_sec / 60.0 - 1e-9))) / 60.0
             return vals, info
 
         info["mode"] = "planned"
@@ -949,33 +1169,11 @@ class ProjectTask(models.Model):
         if finished:
             vals["actual_finish_date"] = now
             vals["date_end"] = now
-            if p_end:
-                if now < p_end:
-                    info["early_min"] = ceil_minutes_between(now, p_end)
-                    if self.deadline_is_auto and self.date_deadline:
-                        vals["date_deadline"] = False
-                        vals["deadline_is_auto"] = False
-                elif now > p_end:
-                    info["late_min"] = ceil_minutes_between(p_end, now)
-                    vals["date_deadline"] = now
-                    vals["deadline_is_auto"] = True
-                else:
-                    if self.deadline_is_auto and self.date_deadline:
-                        vals["date_deadline"] = False
-                        vals["deadline_is_auto"] = False
-        else:
-            if p_end and now > p_end:
-                over = ceil_minutes_between(p_end, now)
-                new_dl = p_end + timedelta(minutes=over)
-                cur_dl = self.date_deadline
-                info["late_min"] = over
-                if not cur_dl or self.deadline_is_auto or cur_dl < new_dl:
-                    vals["date_deadline"] = new_dl
-                    vals["deadline_is_auto"] = True
-                    info["extended_manual"] = bool(cur_dl and not self.deadline_is_auto and cur_dl < new_dl)
-            elif self.deadline_is_auto and self.date_deadline and not self.child_ids:
-                vals["date_deadline"] = False
-                vals["deadline_is_auto"] = False
+        if p_end:
+            if now < p_end:
+                info["early_min"] = ceil_minutes_between(now, p_end)
+            elif now > p_end:
+                info["late_min"] = ceil_minutes_between(p_end, now)
         return vals, info
 
     def action_timer_reopen(self):
@@ -1001,7 +1199,8 @@ class ProjectTask(models.Model):
             "active_user_id": False,
             "is_paused": False,
         }
-        if self.deadline_is_auto:
+        if self.date_deadline or self.deadline_is_auto:
+            # The Atlikta stamp only exists while the task is Atlikta.
             reopen_vals["date_deadline"] = False
             reopen_vals["deadline_is_auto"] = False
         self.with_context(
@@ -1020,7 +1219,7 @@ class ProjectTask(models.Model):
                     "actual_finish_date": False,
                     "date_end": False,
                 }
-                if anc.deadline_is_auto:
+                if anc.date_deadline or anc.deadline_is_auto:
                     anc_vals["date_deadline"] = False
                     anc_vals["deadline_is_auto"] = False
                 anc.with_context(
@@ -1068,14 +1267,14 @@ class ProjectTask(models.Model):
         """
         R3. Keeps one parent task consistent with its direct subtasks:
           * parent with an AUTO plan (or no plan): plan = span of the subtasks (never a red tail by itself);
-          * parent with a MANUAL plan: the plan is never touched. If a subtask needs more time than the parent,
-            the parent gets an auto deadline = latest subtask end (planned end or deadline) -> red tail.
+          * parent with a MANUAL plan: the plan is never touched (subtasks beyond it are drawn live as a tail);
+          * all subtasks Atlikta -> parent Atlikta, its deadline = the latest subtask Atlikta stamp.
         """
         self.ensure_one()
         children = self.child_ids.filtered(lambda c: c.active)
         if not children:
             return
-        starts, ends, eff_ends = [], [], []
+        starts, ends = [], []
         for c in children:
             c_s = c.planned_date_start
             c_e = c.planned_date_end
@@ -1085,13 +1284,6 @@ class ProjectTask(models.Model):
             if c_s and c_e:
                 starts.append(c_s)
                 ends.append(c_e)
-                if c.state != "1_canceled":
-                    eff = c_e
-                    if c.date_deadline and isinstance(c.date_deadline, datetime) and c.date_deadline > c_e:
-                        eff = c.date_deadline
-                    eff_ends.append(eff)
-            elif c.state != "1_canceled" and c.date_deadline and isinstance(c.date_deadline, datetime):
-                eff_ends.append(c.date_deadline)
 
         vals = {}
         manual_plan = bool(self.planned_date_start and self.planned_date_end) and not self.plan_is_auto
@@ -1119,71 +1311,44 @@ class ProjectTask(models.Model):
                 if w_h > 0:
                     vals["allocated_hours"] = w_h
 
-        p_end = vals.get("planned_date_end", self.planned_date_end)
-
         non_canceled_children = children.filtered(lambda c: c.state != "1_canceled")
         all_children_finished = bool(
             non_canceled_children and all(c.state in ("03_approved", "1_done") for c in non_canceled_children)
         )
 
         if all_children_finished:
+            # Worker-reported finish (Baigti / Patvirtinta) of the latest child.
             child_finish_dates = []
             for c in non_canceled_children:
-                c_p_end = c.planned_date_end
-                # A child's actual completion point:
-                if c.date_deadline and isinstance(c.date_deadline, datetime) and (not c_p_end or c.date_deadline > c_p_end):
-                    child_finish_dates.append(c.date_deadline)
-                elif c.actual_finish_date and isinstance(c.actual_finish_date, datetime):
-                    child_finish_dates.append(c.actual_finish_date)
-                elif c.date_end and isinstance(c.date_end, datetime):
-                    child_finish_dates.append(c.date_end)
-                elif c_p_end and isinstance(c_p_end, datetime):
-                    child_finish_dates.append(c_p_end)
-                elif c.date_deadline and isinstance(c.date_deadline, datetime):
-                    child_finish_dates.append(c.date_deadline)
-
-            if (
-                self.first_timer_start
-                and self.date_deadline
-                and isinstance(self.date_deadline, datetime)
-                and p_end
-                and self.date_deadline > p_end
-                and self.state != "1_canceled"
-            ):
-                child_finish_dates.append(self.date_deadline)
-
+                c_fin = c.actual_finish_date or c.date_end or c.planned_date_end
+                if c_fin and isinstance(c_fin, datetime):
+                    child_finish_dates.append(c_fin)
             max_child_finish = max(child_finish_dates) if child_finish_dates else None
 
             if self.state in ("1_canceled", "02_changes_requested"):
                 vals["actual_finish_date"] = False
                 vals["date_end"] = False
-            elif p_end and max_child_finish:
-                if max_child_finish > p_end:
-                    vals["date_deadline"] = max_child_finish
-                    vals["deadline_is_auto"] = True
-                    vals["actual_finish_date"] = False
-                    vals["date_end"] = max_child_finish
-                elif max_child_finish < p_end:
-                    vals["actual_finish_date"] = max_child_finish
-                    vals["date_end"] = max_child_finish
-                    if self.deadline_is_auto and self.date_deadline:
-                        vals["date_deadline"] = False
-                        vals["deadline_is_auto"] = False
-                else:
-                    # max_child_finish == p_end: exactly on time
-                    vals["actual_finish_date"] = max_child_finish
-                    vals["date_end"] = max_child_finish
-                    if self.deadline_is_auto and self.date_deadline:
-                        vals["date_deadline"] = False
-                        vals["deadline_is_auto"] = False
             elif max_child_finish:
-                vals["actual_finish_date"] = max_child_finish
-                vals["date_end"] = max_child_finish
+                if self.actual_finish_date != max_child_finish:
+                    vals["actual_finish_date"] = max_child_finish
+                if self.date_end != max_child_finish:
+                    vals["date_end"] = max_child_finish
 
             if self.state not in ("1_canceled", "02_changes_requested"):
                 target_state = "1_done" if all(c.state == "1_done" for c in non_canceled_children) else "03_approved"
                 if self.state != target_state:
                     vals["state"] = target_state
+                if target_state == "1_done":
+                    # Container Atlikta stamp = the latest child Atlikta stamp (a Can Edit correction is kept).
+                    stamps = [
+                        c.date_deadline or c.actual_finish_date or c.date_end
+                        for c in non_canceled_children
+                    ]
+                    stamps = [s for s in stamps if s and isinstance(s, datetime)]
+                    stamp = max(stamps) if stamps else fields.Datetime.now()
+                    if not self.date_deadline or (self.deadline_is_auto and self.date_deadline != stamp):
+                        vals["date_deadline"] = stamp
+                        vals["deadline_is_auto"] = True
         else:
             # Not all children finished: container CANNOT have early finish!
             if self.actual_finish_date:
@@ -1193,27 +1358,10 @@ class ProjectTask(models.Model):
             if self.state in ("03_approved", "1_done"):
                 vals["state"] = "01_in_progress"
 
-            # Check late tail while in progress
-            tail_end = max(eff_ends) if eff_ends else None
-            if (
-                self.first_timer_start
-                and self.date_deadline
-                and isinstance(self.date_deadline, datetime)
-                and p_end
-                and self.date_deadline > p_end
-                and self.state != "1_canceled"
-            ):
-                tail_end = max(tail_end, self.date_deadline) if tail_end else self.date_deadline
-            cur_dl = self.date_deadline
-            if p_end and tail_end and tail_end > p_end:
-                if not cur_dl or self.deadline_is_auto or cur_dl < tail_end:
-                    if cur_dl != tail_end or not self.deadline_is_auto:
-                        vals["date_deadline"] = tail_end
-                        vals["deadline_is_auto"] = True
-            elif self.deadline_is_auto and cur_dl:
-                # Subtasks no longer overflow the parent: the system-written tail goes away.
-                vals["date_deadline"] = False
-                vals["deadline_is_auto"] = False
+        # The Atlikta stamp only exists while the container is Atlikta.
+        if vals.get("state", self.state) != "1_done" and (self.date_deadline or self.deadline_is_auto):
+            vals["date_deadline"] = False
+            vals["deadline_is_auto"] = False
 
         if vals:
             try:
@@ -1374,11 +1522,29 @@ class ProjectTask(models.Model):
                 except Exception:
                     pass
 
+            # Deadline = Atlikta finish stamp. On an unfinished new task a deadline is a plan -> planned end.
+            if vals.get("state") == "1_done":
+                if not vals.get("date_deadline"):
+                    vals["date_deadline"] = fields.Datetime.now()
+                    vals["deadline_is_auto"] = True
+                elif not is_trusted and not self._has_edit_rights():
+                    raise AccessError(_("Terminą (faktinę pabaigą) gali taisyti tik „GanntLT: Can Edit“ vartotojas."))
+            elif "date_deadline" in vals:
+                new_dl = vals.pop("date_deadline")
+                vals.pop("deadline_is_auto", None)
+                if new_dl and not vals.get("planned_date_end"):
+                    dl_dt = fields.Datetime.to_datetime(new_dl) if isinstance(new_dl, (str, date)) else new_dl
+                    s_raw = vals.get("planned_date_start")
+                    s_chk = fields.Datetime.to_datetime(s_raw) if isinstance(s_raw, (str, date)) else s_raw
+                    if not s_chk or not dl_dt or s_chk <= dl_dt:
+                        vals["planned_date_end"] = new_dl
+                        vals.setdefault("plan_is_auto", False)
+
             self._normalize_form_datetime_vals(vals)
             s_dt_obj = None
             e_dt_obj = None
             s = vals.get("planned_date_start")
-            e = vals.get("planned_date_end") or vals.get("date_deadline")
+            e = vals.get("planned_date_end")
             if s and e:
                 try:
                     s_dt_obj = fields.Datetime.to_datetime(s) if isinstance(s, str) else s
@@ -1465,14 +1631,37 @@ class ProjectTask(models.Model):
         trusted_skip_prop = bool(is_trusted and self.env.context.get("skip_hierarchy_propagation"))
         trusted_from_finish = bool(is_trusted and self.env.context.get("from_timer_finish"))
         trusted_admin_override = bool(is_trusted and self.env.context.get("gannt_admin_override") and self._has_edit_rights())
+        # Start / Pause write the R1 plan derived from real work: that is not a manual edit, so the
+        # post-approval anti-cheating lock must not block it (e.g. restart after Changes requested).
+        trusted_timer = bool(is_trusted and self.env.context.get("gannt_timer_system"))
 
         if not is_trusted:
             if any(f in vals for f in _APPROVAL_LOCK_FIELDS):
                 raise AccessError(_("Patvirtinimo istorijos ir bazinio plano laukų tiesiogiai keisti negalima."))
-            if self._has_view_rights() and any(f in vals for f in _SCHEDULE_EDIT_FIELDS):
-                self._check_gannt_lt_edit_access()
             if any(f in vals for f in _TIMER_STATE_FIELDS):
                 self._check_gannt_lt_timer_access()
+            if "date_deadline" in vals:
+                # Deadline = Atlikta stamp: only a Can Edit correction on Atlikta tasks is kept.
+                keep_recs = self._gannt_lt_apply_deadline_guard(vals)
+                if keep_recs != self:
+                    vals_dl = vals.pop("date_deadline")
+                    vals.pop("deadline_is_auto", None)
+                    if keep_recs:
+                        keep_recs.write(dict(vals, date_deadline=vals_dl))
+                    rest = self - keep_recs
+                    return rest.write(vals) if vals else True
+
+        # A running timer never survives archiving or "Laukiama" (waiting): the session is booked and the
+        # task is paused with a system reason, so no hidden / forgotten timer keeps counting.
+        if not trusted_timer:
+            stop_reason = False
+            if "active" in vals and not vals.get("active"):
+                stop_reason = _("Automatiškai pristabdyta: užduotis suarchyvuota")
+            elif vals.get("state") == "04_waiting_normal":
+                stop_reason = _("Automatiškai pristabdyta: būsena „Laukiama“")
+            if stop_reason:
+                for rec in self.filtered("is_timer_running"):
+                    rec.sudo()._gannt_lt_do_pause(stop_reason, auto=True)
 
         user_tz = get_user_tz(self.env)
         holidays_cache = {}
@@ -1504,24 +1693,24 @@ class ProjectTask(models.Model):
             except (ValueError, TypeError):
                 pass
 
-        # A user (form, timeline drag) typing planned dates / a deadline makes them MANUAL.
-        # Internal system writes pass context gannt_auto_plan and keep their own flags.
+        # A user (form, timeline drag) typing planned dates makes them MANUAL; a Can Edit user correcting the
+        # Atlikta stamp marks it as a manual correction. Internal system writes pass gannt_auto_plan.
         if not auto_ctx:
             if ("planned_date_start" in vals or "planned_date_end" in vals) and "plan_is_auto" not in vals:
                 vals["plan_is_auto"] = False
             if "date_deadline" in vals and "deadline_is_auto" not in vals:
                 vals["deadline_is_auto"] = False
 
-        # Auto-update allocated_hours from working hours (darbo valandos) if dates are modified
+        # Auto-update allocated_hours from working hours (darbo valandos) if planned dates are modified
         needs_multi_alloc = False
         if (
-            ("planned_date_start" in vals or "planned_date_end" in vals or ("date_deadline" in vals and not auto_ctx))
+            ("planned_date_start" in vals or "planned_date_end" in vals)
             and "allocated_hours" not in vals
         ):
             if len(self) == 1:
                 rec = self[0]
                 s_val = vals.get("planned_date_start") if "planned_date_start" in vals else rec.planned_date_start
-                e_val = vals.get("planned_date_end") if "planned_date_end" in vals else (rec.planned_date_end or (vals.get("date_deadline") if "date_deadline" in vals else rec.date_deadline))
+                e_val = vals.get("planned_date_end") if "planned_date_end" in vals else rec.planned_date_end
                 if not s_val and not e_val:
                     vals["allocated_hours"] = 0.0
                 elif s_val and e_val:
@@ -1544,8 +1733,9 @@ class ProjectTask(models.Model):
             rec.id: (rec.state in ("03_approved", "1_done") and not rec.is_timer_running)
             for rec in self
         }
+        prev_state = {rec.id: rec.state for rec in self}
         # Immutability validation (Anti-Cheating): once approved, start cannot be moved & duration cannot be decreased
-        if not trusted_from_finish and not trusted_skip_prop and not trusted_admin_override:
+        if not trusted_from_finish and not trusted_skip_prop and not trusted_admin_override and not trusted_timer:
             for rec in self:
                 # Concurrency lock check: if task is active or paused by another worker
                 if (
@@ -1628,20 +1818,6 @@ class ProjectTask(models.Model):
                                 % (rec.name, round(base_dur, 2))
                             )
 
-                    # Rule 4: Cannot clear or shorten date_deadline manually once approved/completed
-                    if "date_deadline" in vals and not is_trusted:
-                        new_dl = vals.get("date_deadline")
-                        if not new_dl and rec.date_deadline:
-                            raise ValidationError(
-                                _("Užduotis „%s“ jau buvo patvirtinta. Termino (Deadline) išvalyti negalima.") % rec.name
-                            )
-                        if new_dl and rec.date_deadline:
-                            new_dl_dt = fields.Datetime.to_datetime(new_dl) if isinstance(new_dl, str) else new_dl
-                            if isinstance(new_dl_dt, datetime) and new_dl_dt < rec.date_deadline:
-                                raise ValidationError(
-                                    _("Užduotis „%s“ jau buvo patvirtinta. Termino (Deadline) sutrumpinti negalima.") % rec.name
-                                )
-
                 # Parent task hierarchy state rule:
                 # A parent task CANNOT be marked '1_done' (Done) until ALL tasks below it are '1_done' (Done).
                 if "state" in vals and not auto_ctx and rec.child_ids:
@@ -1676,7 +1852,7 @@ class ProjectTask(models.Model):
         if needs_multi_alloc:
             for rec in self:
                 s_dt = rec.planned_date_start
-                e_dt = rec.planned_date_end or rec.date_deadline
+                e_dt = rec.planned_date_end
                 target_alloc = None
                 if not s_dt and not e_dt:
                     if rec.allocated_hours:
@@ -1697,27 +1873,15 @@ class ProjectTask(models.Model):
                         _gannt_lt_trusted_token=_TRUSTED_CONTEXT_TOKEN,
                     ).write({"allocated_hours": target_alloc})
 
-        # An auto-written deadline is only true while the plan ends BEFORE it. When the plan end was moved
-        # (form / timeline drag-resize) up to or past it, the system clears it. Typed deadlines are never touched.
+        # The Atlikta stamp (date_deadline) is never touched by plan edits; only subtask cascade here.
         if not auto_ctx and ("planned_date_end" in vals or "planned_date_start" in vals):
             for rec in self:
-                if (
-                    rec.deadline_is_auto and rec.date_deadline and rec.planned_date_end
-                    and rec.planned_date_end >= rec.date_deadline
-                ):
-                    rec.with_context(
-                        skip_hierarchy_propagation=True,
-                        gannt_auto_plan=True,
-                        mail_notrack=True,
-                        _gannt_lt_trusted_token=_TRUSTED_CONTEXT_TOKEN,
-                    ).write({"date_deadline": False, "deadline_is_auto": False})
                 if rec.planned_date_start and rec.planned_date_end and rec.child_ids:
                     rec._cascade_planned_dates_to_unscheduled_descendants(rec.planned_date_start, rec.planned_date_end)
 
         # When state is changed directly to Done ('1_done') or Approved ('03_approved') via Form/Kanban/Gantt:
         # evaluate _work_stop_vals(now, cur_total_sec, finished=True) ONLY when transitioning from a non-completed
-        # state (or while timer is running). Confirming an already-Approved ('03_approved') task into Done ('1_done')
-        # preserves the worker's original completion deadline.
+        # state (or while timer is running). Becoming Done ('1_done') always stamps date_deadline = now (true finish).
         if (
             "state" in vals
             and not trusted_from_finish
@@ -1731,7 +1895,8 @@ class ProjectTask(models.Model):
                         eff_sec = int(round((rec.effective_hours or 0.0) * 3600))
                         cur_total_sec = max(rec.timer_total_seconds or 0, eff_sec)
                         if rec.is_timer_running and rec.timer_start:
-                            cur_total_sec += max(0, int((now - rec.timer_start).total_seconds()))
+                            # Book the running session like Baigti does (form / kanban / Gantt status change).
+                            cur_total_sec += rec._gannt_lt_log_timer_session(now, _("Darbas baigtas (būsenos keitimas)"))
                         stop_vals, _stop_info = rec._work_stop_vals(now, cur_total_sec, finished=True)
                         if rec.is_timer_running:
                             stop_vals.update({
@@ -1747,6 +1912,20 @@ class ProjectTask(models.Model):
                                 mail_notrack=True,
                                 _gannt_lt_trusted_token=_TRUSTED_CONTEXT_TOKEN,
                             ).write(stop_vals)
+                    # Deadline = Atlikta finish stamp: written the moment the task becomes Atlikta,
+                    # removed when an Atlikta task goes back to Patvirtinta.
+                    stamp_vals = {}
+                    if new_state == "1_done" and prev_state.get(rec.id) != "1_done" and "date_deadline" not in vals:
+                        stamp_vals = {"date_deadline": now, "deadline_is_auto": True}
+                    elif new_state == "03_approved" and (rec.date_deadline or rec.deadline_is_auto):
+                        stamp_vals = {"date_deadline": False, "deadline_is_auto": False}
+                    if stamp_vals:
+                        rec.with_context(
+                            skip_hierarchy_propagation=True,
+                            gannt_auto_plan=True,
+                            mail_notrack=True,
+                            _gannt_lt_trusted_token=_TRUSTED_CONTEXT_TOKEN,
+                        ).write(stamp_vals)
                     if not rec.has_been_approved:
                         s_dt = rec.planned_date_start
                         e_dt = rec.planned_date_end
@@ -1788,12 +1967,19 @@ class ProjectTask(models.Model):
                             "is_paused": False,
                         })
             elif new_state == "1_canceled":
+                now_c = fields.Datetime.now()
                 for rec in self:
                     cancel_vals = {}
                     if rec.is_timer_running or rec.timer_start:
+                        # Keep the time already worked in this session (timesheet + total) before stopping.
+                        eff_sec_c = int(round((rec.effective_hours or 0.0) * 3600))
+                        base_c = max(rec.timer_total_seconds or 0, eff_sec_c)
+                        worked_c = rec._gannt_lt_log_timer_session(now_c, _("Darbas nutrauktas (atšaukta)"))
+                        if worked_c:
+                            cancel_vals["timer_total_seconds"] = base_c + worked_c
                         cancel_vals["is_timer_running"] = False
                         cancel_vals["timer_start"] = False
-                    if rec.deadline_is_auto and rec.date_deadline:
+                    if rec.date_deadline or rec.deadline_is_auto:
                         cancel_vals["date_deadline"] = False
                         cancel_vals["deadline_is_auto"] = False
                     if rec.actual_finish_date:
@@ -1824,6 +2010,8 @@ class ProjectTask(models.Model):
                                 "state": "01_in_progress",
                                 "actual_finish_date": False,
                                 "date_end": False,
+                                "date_deadline": False,
+                                "deadline_is_auto": False,
                             })
                         anc = anc.parent_id
             elif new_state in ("01_in_progress", "02_changes_requested", "04_waiting_normal"):
@@ -1833,7 +2021,7 @@ class ProjectTask(models.Model):
                         reset_vals["actual_finish_date"] = False
                     if rec.date_end:
                         reset_vals["date_end"] = False
-                    if rec.deadline_is_auto:
+                    if rec.date_deadline or rec.deadline_is_auto:
                         reset_vals["date_deadline"] = False
                         reset_vals["deadline_is_auto"] = False
                     if reset_vals:
@@ -1853,7 +2041,7 @@ class ProjectTask(models.Model):
                                 "actual_finish_date": False,
                                 "date_end": False,
                             }
-                            if anc.deadline_is_auto:
+                            if anc.date_deadline or anc.deadline_is_auto:
                                 anc_vals["date_deadline"] = False
                                 anc_vals["deadline_is_auto"] = False
                             anc.with_context(
@@ -2067,17 +2255,145 @@ class ProjectTask(models.Model):
                 "project_name": rec_proj.name if rec_proj else "Be projekto",
             }
 
+        # ---------------------------------------------------------------------
+        # MO parent -> child nesting (Odoo 19 mrp.production.group parent_ids / child_ids graph)
+        # ---------------------------------------------------------------------
+        MO_TREE_MAX_DEPTH = 20
+        MO_TREE_MAX_TOTAL = 5000
+        mo_tree_enabled = bool(
+            has_mrp
+            and "production_group_id" in self.env["mrp.production"]._fields
+            and "mrp.production.group" in self.env
+            and self.env["mrp.production.group"].has_access("read")
+        )
+
+        def _mo_project_visible(mo):
+            proj = mo.project_id if "project_id" in mo._fields else False
+            return not (proj and not proj.has_access("read"))
+
+        def _collect_mo_descendants(root_mos):
+            """BFS over production groups (child_ids): all non-cancelled descendant MOs the user can read."""
+            mo_model = self.env["mrp.production"]
+            if not mo_tree_enabled or not root_mos:
+                return mo_model.browse([])
+            seen = set(root_mos.ids)
+            found = mo_model.browse([])
+            frontier = root_mos
+            for _level in range(MO_TREE_MAX_DEPTH):
+                child_groups = frontier.mapped("production_group_id.child_ids")
+                if not child_groups:
+                    break
+                level = mo_model.search([
+                    ("production_group_id", "in", child_groups.ids),
+                    ("state", "!=", "cancel"),
+                    ("id", "not in", list(seen)),
+                ], order="date_start, id")
+                level = level.filtered(_mo_project_visible)
+                if not level:
+                    break
+                seen.update(level.ids)
+                found |= level
+                if len(seen) >= MO_TREE_MAX_TOTAL:
+                    break
+                frontier = level
+            return found
+
+        def _assign_mo_parents(visible_mos):
+            """Returns ({mo_id: primary parent MO}, {mo_id: [other parent names]}) inside visible_mos.
+            Primary parent = earliest (date_start, id); links that would close a cycle are dropped."""
+            primary = {}
+            others = {}
+            if not mo_tree_enabled or not visible_mos:
+                return primary, others
+            vis_by_group = {}
+            for mo in visible_mos:
+                if mo.production_group_id:
+                    vis_by_group.setdefault(mo.production_group_id.id, []).append(mo)
+            for mo in visible_mos:
+                grp = mo.production_group_id
+                if not grp:
+                    continue
+                cands = []
+                for pg in grp.parent_ids:
+                    if pg.id == grp.id:
+                        continue
+                    cands.extend(c for c in vis_by_group.get(pg.id, []) if c.id != mo.id)
+                if not cands:
+                    continue
+                cands.sort(key=lambda c: (c.date_start or c.create_date or now_utc, c.id))
+                primary[mo.id] = cands[0]
+                if len(cands) > 1:
+                    others[mo.id] = [c.name for c in cands[1:]]
+            for mo_id in list(primary):
+                seen = {mo_id}
+                cur = primary.get(mo_id)
+                while cur is not None:
+                    if cur.id == mo_id:
+                        primary.pop(mo_id, None)  # cycle through this MO -> it becomes a root
+                        break
+                    if cur.id in seen:
+                        break  # cycle further up; broken when that MO is processed
+                    seen.add(cur.id)
+                    cur = primary.get(cur.id)
+            return primary, others
+
+        def _emit_mo_subtree(mos, section_key, fallback_start, proj_for, user_ok, primary, others):
+            """MO rows nested by primary parent (parent before children) with roll-up flags for collapsed parents."""
+            mo_by_id = {m.id: m for m in mos}
+            children = {}
+            roots = []
+            for m in mos:
+                par = primary.get(m.id)
+                if par is not None and par.id in mo_by_id:
+                    children.setdefault(par.id, []).append(m)
+                else:
+                    roots.append(m)
+            items = {}
+            ordered = []
+
+            def visit(m, parent_key):
+                item = _build_supply_gantt_item("mo", m, parent_key, fallback_start, proj_for(m), m.user_id if user_ok else False)
+                par = primary.get(m.id)
+                item["mo_parent_name"] = par.name if (par is not None and par.id in mo_by_id) else ""
+                item["also_needed_by"] = others.get(m.id, [])
+                items[m.id] = item
+                ordered.append(item)
+                kids = children.get(m.id, [])
+                n_desc = 0
+                n_late = 0
+                for k in kids:
+                    if k.id in items:
+                        continue
+                    visit(k, f"mo_{m.id}")
+                    ki = items[k.id]
+                    n_desc += 1 + ki["mo_descendant_count"]
+                    n_late += (1 if ki["is_overdue_past"] else 0) + ki["mo_overdue_child_count"]
+                item["mo_child_count"] = len(kids)
+                item["mo_descendant_count"] = n_desc
+                item["mo_overdue_child_count"] = n_late
+                item["has_overdue_children"] = n_late > 0
+
+            for r in roots:
+                visit(r, section_key)
+            for m in mos:  # safety net: anything not reached (should not happen) is shown as a root
+                if m.id not in items:
+                    visit(m, section_key)
+            return ordered
+
         if is_only_mo or is_only_po or is_only_delivery:
             gantt_tasks = []
             if is_only_mo and has_mrp:
                 mo_model = self.env["mrp.production"]
                 mo_has_proj = "project_id" in mo_model._fields
                 mo_has_user = "user_id" in mo_model._fields
-                for mo in mo_model.search([("state", "!=", "cancel")], order="date_start, id", limit=2000):
-                    proj_r = mo.project_id if mo_has_proj else False
-                    if proj_r and not proj_r.has_access("read"):
-                        continue
-                    gantt_tasks.append(_build_supply_gantt_item("mo", mo, None, now_utc, proj_r, mo.user_id if mo_has_user else False))
+                vis_mos = mo_model.search([("state", "!=", "cancel")], order="date_start, id", limit=2000).filtered(_mo_project_visible)
+                vis_mos |= _collect_mo_descendants(vis_mos)
+                prim, oth = _assign_mo_parents(vis_mos)
+                gantt_tasks.extend(_emit_mo_subtree(
+                    list(vis_mos), None, now_utc,
+                    (lambda m: m.project_id) if mo_has_proj else (lambda m: False),
+                    mo_has_user, prim, oth,
+                ))
             elif is_only_po and has_purchase:
                 po_model = self.env["purchase.order"]
                 po_has_proj = "project_id" in po_model._fields
@@ -2367,6 +2683,23 @@ class ProjectTask(models.Model):
             finally:
                 visiting_tasks.discard(t.id)
 
+        def has_open_end(t):
+            """True when an unfinished task has no committed end: no deadline and either no planned end
+            or an R1 auto plan on a leaf task (it follows the real work, so it can never be overdue)."""
+            if t.date_deadline:
+                return False
+            if not t.planned_date_end:
+                return True
+            return bool(t.plan_is_auto and not children_by_parent_id.get(t.id))
+
+        def is_open_ended_leaf(t):
+            """Same rule as the ∞ continuous row: open end, no subtasks, no planned parent end to inherit."""
+            return bool(
+                has_open_end(t)
+                and not children_by_parent_id.get(t.id)
+                and (not t.parent_id or not t.parent_id.planned_date_end)
+            )
+
         # Hierarchical progress calculation helper (Odoo 19 progress scale: 0.0..1.0)
         task_metrics_cache = {}
         visiting_metrics = set()
@@ -2470,17 +2803,12 @@ class ProjectTask(models.Model):
                 kind = ""
                 deadline_out = own_dl
 
-                has_plan = manual or bool(task_obj.parent_id) or bool(children)
-                if task_obj.state == "1_canceled":
-                    allow_own_dl = not task_obj.deadline_is_auto
-                else:
-                    allow_own_dl = (not task_obj.deadline_is_auto) or bool(
-                        task_obj.first_timer_start
-                        or task_obj.timer_total_seconds
-                        or task_obj.effective_hours
-                        or task_obj.state in ("03_approved", "1_done", "02_changes_requested")
-                    )
-                if own_dl and own_dl > eff_end and has_plan and allow_own_dl:
+                # R1 auto-plan leaf: the plan IS the real work -> never a tail.
+                r1_leaf = bool(task_obj.plan_is_auto and not children)
+                has_plan = (manual or bool(task_obj.parent_id) or bool(children)) and not r1_leaf
+                # The deadline is the Atlikta finish stamp: it only exists (and only counts) on Atlikta tasks.
+                is_atlikta = task_obj.state == "1_done"
+                if own_dl and is_atlikta and own_dl > eff_end and has_plan:
                     eff_end = own_dl
                     kind = "late"
                 if task_obj.is_timer_running and task_obj.state != "1_canceled" and has_plan and now_local > eff_end:
@@ -2509,48 +2837,18 @@ class ProjectTask(models.Model):
                 early_days = 0
                 actual_finish_dt = None
 
-                is_task_completed = task_obj.state in ("03_approved", "1_done")
-                if not kind and is_task_completed:
-                    if children:
-                        all_subs_finished = bool(
-                            non_canceled_children and all(
-                                c.state in ("03_approved", "1_done") for c in non_canceled_children
-                            )
-                        )
-                        if all_subs_finished:
-                            finish_dts = []
-                            for child, cres in child_delay_results:
-                                if cres.get("kind") and cres.get("end"):
-                                    finish_dts.append(cres["end"])
-                                elif cres.get("actual_finish_date"):
-                                    finish_dts.append(cres["actual_finish_date"])
-                                elif child.date_deadline and (not child.planned_date_end or child.date_deadline > child.planned_date_end):
-                                    finish_dts.append(utc_to_local_dt(self.env, child.date_deadline, user_tz=user_tz))
-                                elif child.actual_finish_date:
-                                    finish_dts.append(utc_to_local_dt(self.env, child.actual_finish_date, user_tz=user_tz))
-                                elif child.date_end:
-                                    finish_dts.append(utc_to_local_dt(self.env, child.date_end, user_tz=user_tz))
-                                elif child.planned_date_end:
-                                    finish_dts.append(utc_to_local_dt(self.env, child.planned_date_end, user_tz=user_tz))
-
-                            if finish_dts:
-                                max_f = max(finish_dts)
-                                if max_f < t_e:
-                                    has_early_finish = True
-                                    actual_finish_dt = max_f
-                                    early_minutes = ceil_minutes_between(max_f, t_e)
-                                    early_hours = round(early_minutes / 60.0, 1)
-                                    early_days = (t_e.date() - max_f.date()).days if t_e.date() > max_f.date() else 0
-                    else:
-                        leaf_act = task_obj.actual_finish_date or task_obj.date_end
-                        if leaf_act:
-                            leaf_act_loc = utc_to_local_dt(self.env, leaf_act, user_tz=user_tz)
-                            if leaf_act_loc < t_e:
-                                has_early_finish = True
-                                actual_finish_dt = leaf_act_loc
-                                early_minutes = ceil_minutes_between(leaf_act_loc, t_e)
-                                early_hours = round(early_minutes / 60.0, 1)
-                                early_days = (t_e.date() - leaf_act_loc.date()).days if t_e.date() > leaf_act_loc.date() else 0
+                # Green tail only for Atlikta: the Atlikta stamp (deadline) before the planned end.
+                if not kind and is_atlikta and has_plan:
+                    fin_loc = own_dl
+                    if not fin_loc:
+                        fin_raw = task_obj.actual_finish_date or task_obj.date_end
+                        fin_loc = utc_to_local_dt(self.env, fin_raw, user_tz=user_tz) if fin_raw else None
+                    if fin_loc and fin_loc < t_e:
+                        has_early_finish = True
+                        actual_finish_dt = fin_loc
+                        early_minutes = ceil_minutes_between(fin_loc, t_e)
+                        early_hours = round(early_minutes / 60.0, 1)
+                        early_days = (t_e.date() - fin_loc.date()).days if t_e.date() > fin_loc.date() else 0
 
                 res = {
                     "deadline": deadline_out,
@@ -2603,8 +2901,7 @@ class ProjectTask(models.Model):
             is_t_continuous = bool(
                 not t_is_done
                 and t_state not in ("1_done", "03_approved", "1_canceled")
-                and not t.planned_date_end
-                and not t.date_deadline
+                and has_open_end(t)
                 and not subtasks
                 and (not t.parent_id or not t.parent_id.planned_date_end)
             )
@@ -2889,6 +3186,47 @@ class ProjectTask(models.Model):
                 except Exception as e:
                     _logger.warning("Error searching MOs for projects: %s", e)
 
+        # MO nesting: pull child MOs (sub-assemblies, often without a project) under their parent MO's project
+        # so each MO is listed exactly once, nested under its primary visible parent.
+        mo_primary, mo_others = {}, {}
+        if mos_by_proj_id and mo_tree_enabled:
+            try:
+                mo_model = self.env["mrp.production"]
+                proj_mos = mo_model.browse([m.id for lst in mos_by_proj_id.values() for m in lst])
+                all_tree_mos = proj_mos | _collect_mo_descendants(proj_mos)
+                mo_primary, mo_others = _assign_mo_parents(all_tree_mos)
+                in_view_proj_ids = set(mos_by_proj_id.keys())
+                # With project-level filters (active / overdue) a parent's project may be skipped later,
+                # so only pull children WITHOUT an in-view project; others keep their own project.
+                allow_cross_project = not (is_only_active or is_only_overdue)
+
+                def _home_project(mo):
+                    own = mo.project_id.id if mo.project_id else False
+                    seen = set()
+                    cur = mo
+                    while cur.id in mo_primary and cur.id not in seen:
+                        seen.add(cur.id)
+                        cur = mo_primary[cur.id]
+                    root_proj = cur.project_id.id if cur.project_id else False
+                    if root_proj not in in_view_proj_ids:
+                        return own if own in in_view_proj_ids else False
+                    if own and own in in_view_proj_ids and own != root_proj and not allow_cross_project:
+                        return own
+                    return root_proj
+
+                new_map = {}
+                for mo in all_tree_mos:
+                    home = _home_project(mo)
+                    if home:
+                        new_map.setdefault(home, []).append(mo)
+                for pid, lst in new_map.items():
+                    lst.sort(key=lambda m: (m.date_start or m.create_date or now_utc, m.id))
+                mos_by_proj_id = new_map
+            except Exception as e:
+                _logger.warning("Error nesting MOs for projects: %s", e)
+                mo_primary, mo_others = {}, {}
+        emitted_mo_ids = set()
+
         deliveries_by_proj_id = {}
         if projects and "stock.picking" in self.env:
             pick_model = self.env["stock.picking"]
@@ -2973,8 +3311,7 @@ class ProjectTask(models.Model):
                 and (
                     not p_tasks
                     or any(
-                        not t.planned_date_end
-                        and not t.date_deadline
+                        has_open_end(t)
                         and (t.state or "01_in_progress") not in ("1_done", "03_approved", "1_canceled")
                         for t in p_tasks
                     )
@@ -3156,10 +3493,16 @@ class ProjectTask(models.Model):
             elif p_update_status == "off_track":
                 p_state = "1_off_track"
                 project_color = "#ef4444"
-            elif p_update_status == "done" or p_is_done or "done" in p_stage_name or "completed" in p_stage_name:
+            elif p_update_status == "done" or p_self_done or (p_stage and getattr(p_stage, "fold", False)):
                 p_state = "1_done"
                 project_color = "#16a34a"
                 p_is_done = True
+                p_prog = 1.0  # A completed project shows 100% like a completed task
+            elif p_is_done:
+                # Every task is finished but the PM has not pressed Complete yet: like a Patvirtinta task
+                # (green, no checkmark, no deadline stamp) and it stays in the "active" filter.
+                p_state = "03_approved"
+                project_color = "#10b981"
             elif "approved" in p_stage_name or "patvirtinta" in p_stage_name:
                 p_state = "03_approved"
                 project_color = "#10b981"
@@ -3207,6 +3550,8 @@ class ProjectTask(models.Model):
                 tm = get_task_metrics(t)
                 if tm.get("is_done") or t.state in ("1_done", "03_approved", "1_canceled"):
                     continue
+                if is_open_ended_leaf(t):
+                    continue
                 t_s, t_e = get_task_dates(t)
                 t_has_end_or_dl = bool(t.planned_date_end or t.date_deadline or (t.parent_id and t.parent_id.planned_date_end))
                 if t_has_end_or_dl and t_e < now_local:
@@ -3227,10 +3572,12 @@ class ProjectTask(models.Model):
 
             if is_only_overdue and not is_p_overdue_past:
                 continue
+            # Formally completed (Complete status / closed stage). "All tasks finished" alone is not enough:
+            # such a project still needs the PM's Complete, so it stays in the active filter without a checkmark.
+            p_formally_done = p_state == "1_done" or p_update_status == "done"
             if is_only_active and (
-                p_is_done
-                or p_state in ("1_done", "03_approved", "1_canceled")
-                or p_update_status == "done"
+                p_formally_done
+                or p_state == "1_canceled"
                 or "cancel" in p_stage_name
                 or "atšauk" in p_stage_name
             ):
@@ -3294,7 +3641,8 @@ class ProjectTask(models.Model):
                 "has_overdue_tasks": p_has_overdue_task,
                 "is_project": True,
                 "is_milestone": False,
-                "is_done": bool(p_is_done),
+                "is_done": bool(p_formally_done),
+                "all_tasks_done": bool(p_is_done),
                 "readonly": not can_edit,
             })
 
@@ -3637,8 +3985,13 @@ class ProjectTask(models.Model):
                 "project_id": p.id,
             })
 
-            for mo in p_mos:
-                gantt_tasks.append(_build_supply_gantt_item("mo", mo, mo_group_key, p_start, p, mo.user_id if hasattr(mo, "user_id") else False))
+            mo_rows = _emit_mo_subtree(
+                p_mos, mo_group_key, p_start, lambda m, _p=p: _p,
+                "user_id" in self.env["mrp.production"]._fields if p_mos else False,
+                mo_primary, mo_others,
+            )
+            gantt_tasks.extend(mo_rows)
+            emitted_mo_ids.update(r["odoo_id"] for r in mo_rows)
 
             # -----------------------------------------------------------------
             # SECTION 4: 🚚 Pristatymas (Deliveries)
@@ -3686,10 +4039,10 @@ class ProjectTask(models.Model):
 
         # Standalone MOs, POs, and Deliveries without a project (ACL-checked, NO .sudo())
         if not explicit_proj_id and not is_only_overdue and not cleaned_domain and not user_id_int:
-            def _append_standalone_group(kind, recs, group_id, group_label, group_flag, color, all_done, prog, user_field_ok):
+            def _append_standalone_group(kind, recs, group_id, group_label, group_flag, color, all_done, prog, user_field_ok, prebuilt=None):
                 if not recs:
                     return
-                built_items = [
+                built_items = prebuilt if prebuilt is not None else [
                     _build_supply_gantt_item(kind, r, group_id, now, False, r.user_id if user_field_ok else False)
                     for r in recs
                 ]
@@ -3727,13 +4080,20 @@ class ProjectTask(models.Model):
                     if "project_id" in mo_model._fields:
                         mo_dom.append(("project_id", "=", False))
                     standalone_mos = mo_model.search(mo_dom, order="date_start, id", limit=1000)
+                    # MOs already nested under a parent MO inside a project section are not listed twice
+                    standalone_mos = standalone_mos.filtered(lambda m: m.id not in emitted_mo_ids)
                     if standalone_mos:
                         all_smo_done = all(mo.state == "done" for mo in standalone_mos)
+                        s_prim, s_oth = _assign_mo_parents(standalone_mos)
                         _append_standalone_group(
                             "mo", standalone_mos, "mo_standalone_group",
                             "⚙️ Kiti gamybos užsakymai (be projektų)", "is_mo_standalone_group",
                             "#ea580c", all_smo_done, 1.0 if all_smo_done else 0.5,
                             "user_id" in mo_model._fields,
+                            prebuilt=_emit_mo_subtree(
+                                list(standalone_mos), "mo_standalone_group", now, lambda m: False,
+                                "user_id" in mo_model._fields, s_prim, s_oth,
+                            ),
                         )
                 except Exception as e:
                     _logger.warning("Error fetching standalone MOs: %s", e)
@@ -3782,7 +4142,7 @@ class ProjectTask(models.Model):
         all_task_id_set = set(tasks.ids)
         other_tasks = tasks.filtered(lambda t: t.id not in added_task_ids)
         if is_only_overdue:
-            other_tasks = other_tasks.filtered(lambda t: (not get_task_metrics(t).get("is_done")) and t.state not in ("1_done", "03_approved", "1_canceled") and ((get_task_dates(t)[1] < now_local) or (t.date_deadline and utc_to_local_dt(self.env, t.date_deadline, user_tz=user_tz) < now_local) or (delay_cache.get(t.id) and delay_cache[t.id].get("kind"))))
+            other_tasks = other_tasks.filtered(lambda t: (not get_task_metrics(t).get("is_done")) and t.state not in ("1_done", "03_approved", "1_canceled") and ((get_task_dates(t)[1] < now_local and not is_open_ended_leaf(t)) or (t.date_deadline and utc_to_local_dt(self.env, t.date_deadline, user_tz=user_tz) < now_local) or (delay_cache.get(t.id) and delay_cache[t.id].get("kind"))))
         elif is_only_active:
             other_tasks = other_tasks.filtered(lambda t: (not get_task_metrics(t).get("is_done")) and t.state not in ("1_done", "03_approved", "1_canceled"))
         for t in other_tasks:
@@ -4056,8 +4416,6 @@ class ProjectTask(models.Model):
                     vals["date_start"] = d_start
                 if d_end and hasattr(milestone, "planned_date_end"):
                     vals["planned_date_end"] = d_end
-                if d_end:
-                    vals["deadline"] = d_end
                 if progress is not None:
                     p_val = float(progress)
                     if p_val >= 0.99:
@@ -4230,9 +4588,7 @@ class ProjectTask(models.Model):
         if date_start:
             vals["date_start"] = fields.Date.to_date(date_start)
         if date_end:
-            d_end = fields.Date.to_date(date_end)
-            vals["planned_date_end"] = d_end
-            vals["deadline"] = d_end
+            vals["planned_date_end"] = fields.Date.to_date(date_end)
         ms = ms_model.create(vals)
         return ms.id
 

@@ -53,6 +53,12 @@ class TestGanntLTTimeline(TransactionCase):
             "email": "worker_b@example.com",
             "group_ids": [(6, 0, [group_user.id, group_project_user.id, group_worker.id])],
         })
+        # Timer work is booked to timesheets: workers need an employee record (Pradėti is blocked otherwise)
+        ts_group = cls.env.ref("hr_timesheet.group_hr_timesheet_user", raise_if_not_found=False)
+        for worker in (cls.user_a, cls.user_b):
+            if ts_group:
+                worker.write({"group_ids": [(4, ts_group.id)]})
+            cls.env["hr.employee"].sudo().create({"name": worker.name, "user_id": worker.id, "company_id": cls.env.company.id})
 
     def test_01_working_hours_zero_duration(self):
         """Zero duration task must return 0.0 working hours."""
@@ -446,7 +452,8 @@ class TestGanntLTTimeline(TransactionCase):
         self.assertEqual(calculate_lithuanian_working_hours("2026-10-19", "2026-10-20"), 16.0)
 
     def test_12_reopen_clears_red_delay_tail(self):
-        """When a late task is reopened or moved to in_progress, auto-deadlines and red tails are cleared."""
+        """Deadline = Atlikta stamp: finishing late (Patvirtinta) writes no deadline; Atlikta stamps it (red tail);
+        leaving Atlikta (reopen / in progress / changes requested / waiting / back to Patvirtinta) clears it."""
         s = datetime(2026, 10, 20, 8, 0, 0)
         e = datetime(2026, 10, 20, 12, 0, 0)
         task = self.env["project.task"].create({
@@ -457,68 +464,44 @@ class TestGanntLTTimeline(TransactionCase):
             "plan_is_auto": False,
         })
 
-        # 1. Finish late at 13:30 (triggers auto deadline and red delay tail)
+        def row():
+            data = self.env["project.task"].get_all_in_one_timeline_data(domain=[("id", "=", task.id)])
+            return next(item for item in data["tasks"] if item["id"] == f"task_{task.id}")
+
+        # 1. Finishing late no longer writes a deadline (only Atlikta does)
         finish_late = datetime(2026, 10, 20, 13, 30, 0)
         stop_vals, info = task._work_stop_vals(finish_late, 5.5 * 3600, finished=True)
-        self.assertTrue(stop_vals.get("deadline_is_auto"))
-        self.assertEqual(stop_vals.get("date_deadline"), finish_late)
+        self.assertNotIn("date_deadline", stop_vals)
+        self.assertEqual(info["late_min"], 90)
         stop_vals["state"] = "03_approved"
         task.write(stop_vals)
+        self.assertFalse(task.date_deadline)
+        self.assertFalse(row()["has_deadline_delay"], "Patvirtinta has no tail")
 
-        # Verify timeline data shows red delay tail
-        timeline = self.env["project.task"].get_all_in_one_timeline_data(domain=[("id", "=", task.id)])
-        t_item = next(item for item in timeline["tasks"] if item["id"] == f"task_{task.id}")
-        self.assertTrue(t_item["has_deadline_delay"])
-        self.assertEqual(t_item["delay_minutes"], 90)
+        def mark_done_then(state_back):
+            task.write({"state": "1_done"})
+            self.assertTrue(task.date_deadline, "Atlikta stamps the deadline")
+            self.assertTrue(task.deadline_is_auto)
+            self.assertTrue(row()["has_deadline_delay"], "Atlikta after the planned end -> red tail")
+            task.write({"state": state_back})
+            self.assertFalse(task.date_deadline)
+            self.assertFalse(task.deadline_is_auto)
+            self.assertFalse(row()["has_deadline_delay"])
 
-        # 2. Reopen via action_timer_reopen -> must clear auto deadline and red delay tail
+        # 2. Atlikta -> reopen via action_timer_reopen clears the stamp
+        task.write({"state": "1_done"})
+        before = fields.Datetime.now()
+        self.assertTrue(task.date_deadline and task.date_deadline >= before.replace(microsecond=0) - timedelta(minutes=1))
+        self.assertTrue(row()["has_deadline_delay"])
         task.action_timer_reopen()
         self.assertEqual(task.state, "01_in_progress")
         self.assertFalse(task.date_deadline)
         self.assertFalse(task.deadline_is_auto)
+        self.assertEqual(row()["delay_minutes"], 0)
 
-        timeline_reopened = self.env["project.task"].get_all_in_one_timeline_data(domain=[("id", "=", task.id)])
-        t_reopened_item = next(item for item in timeline_reopened["tasks"] if item["id"] == f"task_{task.id}")
-        self.assertFalse(t_reopened_item["has_deadline_delay"])
-        self.assertEqual(t_reopened_item["delay_minutes"], 0)
-
-        # 3. Finish late again and step back to 01_in_progress via write()
-        stop_vals2, _ = task._work_stop_vals(finish_late, 5.5 * 3600, finished=True)
-        stop_vals2["state"] = "03_approved"
-        task.write(stop_vals2)
-        self.assertTrue(task.deadline_is_auto)
-
-        task.write({"state": "01_in_progress"})
-        self.assertFalse(task.date_deadline)
-        self.assertFalse(task.deadline_is_auto)
-
-        # 4. Finish late again and step back to 02_changes_requested via write()
-        stop_vals3, _ = task._work_stop_vals(finish_late, 5.5 * 3600, finished=True)
-        stop_vals3["state"] = "03_approved"
-        task.write(stop_vals3)
-        self.assertTrue(task.deadline_is_auto)
-
-        task.write({"state": "02_changes_requested"})
-        self.assertFalse(task.date_deadline)
-        self.assertFalse(task.deadline_is_auto)
-
-        timeline_cr = self.env["project.task"].get_all_in_one_timeline_data(domain=[("id", "=", task.id)])
-        t_cr_item = next(item for item in timeline_cr["tasks"] if item["id"] == f"task_{task.id}")
-        self.assertFalse(t_cr_item["has_deadline_delay"])
-
-        # 5. Finish late again and step back to 04_waiting_normal via write()
-        stop_vals4, _ = task._work_stop_vals(finish_late, 5.5 * 3600, finished=True)
-        stop_vals4["state"] = "03_approved"
-        task.write(stop_vals4)
-        self.assertTrue(task.deadline_is_auto)
-
-        task.write({"state": "04_waiting_normal"})
-        self.assertFalse(task.date_deadline)
-        self.assertFalse(task.deadline_is_auto)
-
-        timeline_wn = self.env["project.task"].get_all_in_one_timeline_data(domain=[("id", "=", task.id)])
-        t_wn_item = next(item for item in timeline_wn["tasks"] if item["id"] == f"task_{task.id}")
-        self.assertFalse(t_wn_item["has_deadline_delay"])
+        # 3..6. Atlikta -> in progress / changes requested / waiting / back to Patvirtinta
+        for back in ("01_in_progress", "02_changes_requested", "04_waiting_normal", "03_approved"):
+            mark_done_then(back)
 
     def test_13_baseline_duration_holiday_fallback(self):
         """Holiday / weekend fallback caps duration to standard 8.0h and permits extensions."""
@@ -601,8 +584,10 @@ class TestGanntLTTimeline(TransactionCase):
         milestone.invalidate_recordset()
         self.assertEqual(self.project.date_start, date(2026, 10, 1))
         self.assertEqual(self.project.date, date(2026, 10, 31))
-        self.assertEqual(milestone.deadline, date(2026, 10, 20))
+        self.assertEqual(milestone.planned_date_end, date(2026, 10, 20))
         self.assertTrue(milestone.is_reached)
+        # Deadline = Reached stamp (the real reach day), never the dragged end date
+        self.assertEqual(milestone.deadline, fields.Date.context_today(milestone))
 
         # Call save_timeline_batch_schedule as user_b (who has only Can View rights) -> must raise AccessError
         with self.assertRaises(AccessError):
@@ -1044,7 +1029,7 @@ class TestGanntLTTimeline(TransactionCase):
         ms.invalidate_recordset()
         self.assertEqual(ms.date_start, date(2026, 5, 4))
         self.assertEqual(ms.planned_date_end, date(2026, 5, 12))
-        self.assertEqual(ms.deadline, date(2026, 5, 12))
+        self.assertFalse(ms.deadline, "Unreached milestone: the deadline (reach stamp) stays empty")
 
         # 3. Bug #3: Task with '03_approved' predecessor stays '01_in_progress' on batch schedule save
         pred_app = self.env["project.task"].create({
@@ -1294,6 +1279,7 @@ class TestGanntLTTimeline(TransactionCase):
             "email": "worker@armetlina.lt",
             "group_ids": [(6, 0, [group_proj_user.id, group_worker.id])],
         })
+        self.env["hr.employee"].sudo().create({"name": user_worker.name, "user_id": user_worker.id})
         tl_worker = self.env["project.task"].with_user(user_worker).get_all_in_one_timeline_data(project_id=self.project.id)
         self.assertFalse(tl_worker["can_edit"], "Worker must NOT have can_edit in Gantt")
         self.assertTrue(tl_worker["can_track_time"], "Worker MUST have can_track_time")
@@ -1381,10 +1367,16 @@ class TestGanntLTTimeline(TransactionCase):
             "gannt_admin_override": True,
         }
 
-        with self.assertRaises(AccessError):
+        with self.assertRaises(ValidationError):
             task_app.with_user(self.user_a).with_context(**spoof_ctx).write({
                 "planned_date_start": "2026-06-09 08:00:00",
             })
+        with self.assertRaises(AccessError):
+            self.env["project.task"].with_user(self.user_a).with_context(**spoof_ctx).save_timeline_batch_schedule([{
+                "id": f"task_{task_app.id}",
+                "start_date": "2026-06-09",
+                "end_date": "2026-06-12",
+            }])
         with self.assertRaises(AccessError):
             task_app.with_user(self.user_a).with_context(**spoof_ctx).write({"has_been_approved": False})
 
@@ -1441,12 +1433,17 @@ class TestGanntLTTimeline(TransactionCase):
         self.assertTrue(task.with_user(user_no_gantt).can_edit_gannt_dates)
         self.assertTrue(self.project.with_user(user_no_gantt).can_edit_gannt_dates)
         task.with_user(user_no_gantt).write({
-            "date_deadline": "2026-07-12 17:00:00",
             "allocated_hours": 12.0,
             "state": "1_done",
         })
         self.assertEqual(task.state, "1_done")
+        self.assertTrue(task.date_deadline, "Atlikta stamps the deadline")
+        # The Atlikta stamp may only be corrected by GanntLT Can Edit
+        self.assertFalse(task.with_user(user_no_gantt).can_edit_deadline)
+        with self.assertRaises(AccessError):
+            task.with_user(user_no_gantt).write({"date_deadline": "2026-07-12 17:00:00"})
         task.with_user(user_no_gantt).write({"state": "01_in_progress"})
+        self.assertFalse(task.date_deadline)
         self.project.with_user(user_no_gantt).write({
             "date_start": "2026-07-01",
             "date": "2026-07-31",
@@ -1454,31 +1451,59 @@ class TestGanntLTTimeline(TransactionCase):
         })
         self.assertEqual(self.project.last_update_status, "on_track")
 
-        # Tier 1: Can View blocked on schedule and timer writes, but CAN mark standard Odoo task state Done/Approved
-        for vals in (
-            {"is_timer_running": True},
-            {"planned_date_start": "2026-07-07 08:00:00"},
-        ):
-            with self.assertRaises(AccessError):
-                task.with_user(user_viewer).write(vals)
-        task.with_user(user_viewer).write({"name": "Viewer Neutral Rename"})
-        self.assertEqual(task.name, "Viewer Neutral Rename")
-        task.with_user(user_viewer).write({"state": "1_done"})
-        self.assertEqual(task.state, "1_done")
-        task.with_user(user_viewer).write({"state": "01_in_progress"})
-        self.assertEqual(task.state, "01_in_progress")
+        # Tier 1: Can View blocked on timer writes and Gantt RPC edits, but CAN edit standard Odoo fields & statuses
+        task_std = self.env["project.task"].create({
+            "name": "Tier Standard Fields Task",
+            "project_id": self.project.id,
+            "planned_date_start": "2026-07-06 08:00:00",
+            "planned_date_end": "2026-07-10 17:00:00",
+            "state": "01_in_progress",
+        })
+        with self.assertRaises(AccessError):
+            task_std.with_user(user_viewer).write({"is_timer_running": True})
+        with self.assertRaises(AccessError):
+            self.env["project.task"].with_user(user_viewer).save_timeline_batch_schedule([{
+                "id": f"task_{task_std.id}",
+                "start_date": "2026-07-07",
+                "end_date": "2026-07-11",
+            }])
+        task_std.with_user(user_viewer).write({
+            "name": "Viewer Neutral Rename",
+            "planned_date_start": "2026-07-07 08:00:00",
+            "date_deadline": "2026-07-12 17:00:00",
+        })
+        self.assertEqual(task_std.name, "Viewer Neutral Rename")
+        self.assertFalse(task_std.date_deadline, "A deadline typed on an open task is not stored (plan = planned dates)")
+        task_std.with_user(user_viewer).write({"state": "1_done"})
+        self.assertEqual(task_std.state, "1_done")
+        task_std.with_user(user_viewer).write({"state": "01_in_progress"})
 
-        # Tier 2: Can Track Time blocked on schedule and approval-lock writes
+        # Tier 2: Can Track Time blocked on Gantt RPC edits and approval-lock writes, but CAN edit standard Odoo fields
+        task_std2 = self.env["project.task"].create({
+            "name": "Tier Worker Fields Task",
+            "project_id": self.project.id,
+            "planned_date_start": "2026-07-06 08:00:00",
+            "planned_date_end": "2026-07-10 17:00:00",
+            "state": "01_in_progress",
+        })
+        with self.assertRaises(AccessError):
+            self.env["project.task"].with_user(self.user_a).save_timeline_batch_schedule([{
+                "id": f"task_{task_std2.id}",
+                "start_date": "2026-07-07",
+                "end_date": "2026-07-11",
+            }])
+        task_std2.with_user(self.user_a).write({
+            "planned_date_start": "2026-07-07 08:00:00",
+            "date_deadline": "2026-07-13 17:00:00",
+            "allocated_hours": 16.0,
+            "depend_on_ids": [(4, task_pred.id)],
+        })
         for vals in (
-            {"planned_date_start": "2026-07-07 08:00:00"},
-            {"planned_date_end": "2026-07-13 17:00:00"},
-            {"allocated_hours": 16.0},
-            {"depend_on_ids": [(4, task_pred.id)]},
             {"has_been_approved": True},
             {"approved_baseline_duration": 1.0},
         ):
             with self.assertRaises(AccessError):
-                task.with_user(self.user_a).write(vals)
+                task_std2.with_user(self.user_a).write(vals)
 
         # Tier 3: Can Edit still blocked from directly forging approval-lock fields
         for vals in (
@@ -1517,6 +1542,9 @@ class TestGanntLTTimeline(TransactionCase):
             "planned_date_end": "2026-08-05 17:00:00",
             "state": "01_in_progress",
         })
+        # Fixed weekday working time (Tue 10:00 Vilnius): only working hours are booked
+        fixed_now = datetime(2026, 11, 24, 8, 0, 0)
+        self.patch(fields.Datetime, "now", lambda *a, **k: fixed_now)
         task.with_user(self.user_a).action_timer_start()
         t_past = fields.Datetime.now() - timedelta(minutes=30)
         task.sudo().write({"timer_start": t_past})
@@ -1546,7 +1574,7 @@ class TestGanntLTTimeline(TransactionCase):
             "timer_start": t_past,
             "reason": "Material restock",
         })
-        expected_today = fields.Date.context_today(wiz_a)
+        expected_today = fields.Date.context_today(wiz_a, timestamp=fixed_now)  # the session's local day
         res = wiz_a.action_confirm_pause()
         self.assertEqual(res.get("type"), "ir.actions.act_window_close")
         task.invalidate_recordset()
@@ -1557,7 +1585,7 @@ class TestGanntLTTimeline(TransactionCase):
         lines = self.env["account.analytic.line"].sudo().search([("task_id", "=", task.id)])
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines.date, expected_today)
-        self.assertGreater(lines.unit_amount, 0.0)
+        self.assertAlmostEqual(lines.unit_amount, 0.5, delta=0.02)
 
         # Calling stale wizard again must NOT create duplicate analytic line
         wiz_a.action_confirm_pause()
@@ -1714,39 +1742,62 @@ class TestGanntLTTimeline(TransactionCase):
         self.assertEqual(item_done["progress_percent"], 100)
 
     def test_30_manual_and_auto_deadline_early_finish(self):
-        """Early finish preserves manual deadline (deadline_is_auto=False) and clears auto deadline (deadline_is_auto=True)."""
-        # Manual deadline preserved on early finish
-        manual_dl = datetime(2026, 10, 20, 17, 0, 0)
-        t_manual = self.env["project.task"].create({
-            "name": "Manual Deadline Preserved Task",
+        """Deadline = Atlikta stamp: a typed deadline on an open task becomes the plan; Baigti (Patvirtinta) writes
+        no deadline; Atlikta before the planned end -> green early tail; a Can Edit correction is kept."""
+        Task = self.env["project.task"]
+        # 1. Deadline typed on a new task without planned end -> becomes the planned end, deadline not stored
+        t_plan = Task.create({
+            "name": "Typed Deadline Becomes Plan",
             "project_id": self.project.id,
             "planned_date_start": "2026-10-05 08:00:00",
-            "planned_date_end": "2026-10-16 17:00:00",
-            "date_deadline": manual_dl,
-            "state": "01_in_progress",
+            "date_deadline": "2026-10-20 17:00:00",
         })
-        self.assertFalse(t_manual.deadline_is_auto)
-        t_manual.with_user(self.user_a).action_timer_finish(force_now=datetime(2026, 10, 8, 12, 0, 0))
-        t_manual.invalidate_recordset()
-        self.assertEqual(t_manual.date_deadline, manual_dl)
-        self.assertFalse(t_manual.deadline_is_auto)
+        self.assertEqual(t_plan.planned_date_end, datetime(2026, 10, 20, 17, 0, 0))
+        self.assertFalse(t_plan.date_deadline)
 
-        # Auto deadline cleared on early finish
-        t_auto = self.env["project.task"].create({
-            "name": "Auto Deadline Cleared Task",
+        # 2. Deadline typed on a task that already has a plan -> dropped, plan untouched
+        now = fields.Datetime.now().replace(microsecond=0)
+        p_start, p_end = now - timedelta(days=2), now + timedelta(days=5)
+        t_early = Task.create({
+            "name": "Atlikta Early Task",
             "project_id": self.project.id,
-            "planned_date_start": "2026-10-05 08:00:00",
-            "planned_date_end": "2026-10-16 17:00:00",
+            "planned_date_start": p_start,
+            "planned_date_end": p_end,
+            "date_deadline": now + timedelta(days=9),
             "state": "01_in_progress",
         })
-        t_auto.sudo().with_context(gannt_auto_plan=True).write({
-            "date_deadline": datetime(2026, 10, 22, 17, 0, 0),
-            "deadline_is_auto": True,
-        })
-        t_auto.with_user(self.user_a).action_timer_finish(force_now=datetime(2026, 10, 8, 12, 0, 0))
-        t_auto.invalidate_recordset()
-        self.assertFalse(t_auto.date_deadline)
-        self.assertFalse(t_auto.deadline_is_auto)
+        self.assertEqual(t_early.planned_date_end, p_end)
+        self.assertFalse(t_early.date_deadline)
+
+        def row(t):
+            data = Task.get_all_in_one_timeline_data(domain=[("id", "=", t.id)])
+            return next(item for item in data["tasks"] if item["id"] == f"task_{t.id}")
+
+        # 3. Baigti -> Patvirtinta: no deadline, no tail
+        t_early.with_user(self.user_a).action_timer_finish()
+        t_early.invalidate_recordset()
+        self.assertEqual(t_early.state, "03_approved")
+        self.assertFalse(t_early.date_deadline)
+        r = row(t_early)
+        self.assertFalse(r["has_deadline_delay"])
+        self.assertFalse(r["has_early_finish"], "Patvirtinta never shows a tail")
+
+        # 4. Atlikta before the planned end -> stamp = now, green early tail
+        t_early.write({"state": "1_done"})
+        self.assertTrue(t_early.date_deadline)
+        self.assertTrue(t_early.deadline_is_auto)
+        self.assertLess(abs((t_early.date_deadline - now).total_seconds()), 120)
+        r = row(t_early)
+        self.assertFalse(r["has_deadline_delay"])
+        self.assertTrue(r["has_early_finish"])
+        self.assertTrue(r["actual_finish_date"])
+
+        # 5. Can Edit correction (here: admin) after the planned end -> red tail, flagged manual
+        t_early.write({"date_deadline": p_end + timedelta(days=1)})
+        self.assertFalse(t_early.deadline_is_auto)
+        r = row(t_early)
+        self.assertTrue(r["has_deadline_delay"])
+        self.assertFalse(r["has_early_finish"])
 
     def test_28_empty_domain_readonly_get_and_timer_state_guards(self):
         """Empty domain returns empty tasks, get_all_in_one performs 0 DB writes, and timer finish/reopen guards work."""
@@ -1937,7 +1988,8 @@ class TestGanntLTTimeline(TransactionCase):
         })
         p_early.write({"stage_id": stage_done.id})
         self.assertEqual(p_early.actual_finish_date, today)
-        self.assertFalse(p_early.date_deadline)
+        self.assertEqual(p_early.date_deadline, today, "Complete always stamps the real finish date")
+        self.assertTrue(p_early.deadline_is_auto)
         tl_early = Task.get_all_in_one_timeline_data(project_id=p_early.id)
         p_row_early = next(r for r in tl_early["tasks"] if r["id"] == f"proj_{p_early.id}")
         self.assertFalse(p_row_early["has_deadline_delay"])
@@ -1976,17 +2028,22 @@ class TestGanntLTTimeline(TransactionCase):
         self.assertTrue(p_row_dom["has_deadline_delay"])
         self.assertFalse(p_row_dom["has_early_finish"])
 
-        # 5. Manual deadline preserved on reopen
-        manual_dl = today + timedelta(days=20)
+        # 5. A deadline typed on an open project becomes its planned end; Complete stamps; reopen clears the stamp
+        typed_dl = today + timedelta(days=20)
         p_man = Project.create({
-            "name": "Proj Manual Deadline",
+            "name": "Proj Typed Deadline",
             "date_start": today - timedelta(days=10),
-            "date": today + timedelta(days=5),
-            "date_deadline": manual_dl,
+            "date_deadline": typed_dl,
         })
+        self.assertEqual(p_man.date, typed_dl)
+        self.assertFalse(p_man.date_deadline)
+        p_man.write({"date_deadline": today + timedelta(days=30)})
+        self.assertFalse(p_man.date_deadline, "Open project: a typed deadline is not stored")
         mark_done(p_man)
+        self.assertEqual(p_man.date_deadline, today)
         mark_reopen(p_man)
-        self.assertEqual(p_man.date_deadline, manual_dl)
+        self.assertFalse(p_man.date_deadline)
+        self.assertEqual(p_man.date, typed_dl, "The typed planned end is kept on reopen")
         self.assertFalse(p_man.actual_finish_date)
 
     def test_32_editor_only_deadlines_and_continuous_tail(self):
@@ -2010,15 +2067,22 @@ class TestGanntLTTimeline(TransactionCase):
             "planned_date_start": datetime.combine(today - timedelta(days=45), datetime.min.time()) + timedelta(hours=8),
         })
 
-        # Non-editor (Can Track Time + Project Manager) cannot edit deadlines or dates directly
+        # Non-editor (Can Track Time + Project Manager) can still edit standard Odoo fields on forms,
+        # while GanntLT timeline RPC edits stay restricted to Can Edit
         with self.assertRaises(AccessError):
-            t_cont.with_user(worker_user).write({"date_deadline": datetime.combine(today + timedelta(days=5), datetime.min.time())})
-        with self.assertRaises(AccessError):
-            p_cont.with_user(worker_user).write({"date_deadline": today + timedelta(days=5)})
-        with self.assertRaises(AccessError):
-            p_cont.with_user(worker_user).write({"date": today + timedelta(days=5)})
+            Task.with_user(worker_user).save_timeline_batch_schedule([{
+                "id": f"task_{t_cont.id}",
+                "start_date": str(today - timedelta(days=40)),
+                "end_date": str(today + timedelta(days=5)),
+            }])
         self.assertFalse(t_cont.with_user(worker_user).can_edit_gannt_dates)
         self.assertTrue(t_cont.with_user(editor_user).can_edit_gannt_dates)
+        # The deadline (Atlikta / Complete stamp) is greyed out: only Can Edit may correct it
+        self.assertFalse(t_cont.with_user(worker_user).can_edit_deadline)
+        self.assertTrue(t_cont.with_user(editor_user).can_edit_deadline)
+        self.assertFalse(p_cont.with_user(worker_user).can_edit_deadline)
+        self.assertTrue(p_cont.with_user(editor_user).can_edit_deadline)
+        self.assertFalse(p_cont.is_completed_gannt)
 
         # Continuous timeline bars extend up to today without false overdue flags
         tl_cont = Task.with_user(worker_user).get_all_in_one_timeline_data(project_id=p_cont.id)
@@ -2082,8 +2146,14 @@ class TestGanntLTTimeline(TransactionCase):
             p_done.with_user(editor_user).write({"date_start": today - timedelta(days=10)})
         with self.assertRaises(ValidationError):
             p_done.with_user(editor_user).write({"date": today - timedelta(days=10)})
-        with self.assertRaises(ValidationError):
-            p_done.with_user(editor_user).write({"date_deadline": False})
+        # Complete stamp: non-editors cannot touch it, Can Edit may correct it (flagged manual)
+        self.assertEqual(p_done.date_deadline, today)
+        self.assertTrue(p_done.is_completed_gannt)
+        with self.assertRaises(AccessError):
+            p_done.with_user(worker_user).write({"date_deadline": today - timedelta(days=1)})
+        p_done.with_user(editor_user).write({"date_deadline": today - timedelta(days=1)})
+        self.assertEqual(p_done.date_deadline, today - timedelta(days=1))
+        self.assertFalse(p_done.deadline_is_auto)
 
     def test_33_overdue_on_hold_vs_on_track(self):
         """Projects on_track past planned date stay overdue; on_hold projects are paused (not overdue)."""
@@ -2175,6 +2245,10 @@ class TestGanntLTTimeline(TransactionCase):
             "deadline": future_end,
         })
 
+        # A deadline typed on an unreached milestone is not stored (plan = planned dates)
+        self.assertFalse(m_late.deadline)
+        self.assertFalse(m_early.deadline)
+
         # Before reaching: m_late is overdue_past
         d_before = Task.get_all_in_one_timeline_data(project_id=proj.id)
         r_late_before = next(r for r in d_before["tasks"] if r["id"] == f"milestone_{m_late.id}")
@@ -2200,13 +2274,525 @@ class TestGanntLTTimeline(TransactionCase):
         self.assertTrue(r_early_after["has_early_finish"])
         self.assertGreater(r_early_after["early_days"], 0)
 
-        # Un-reach m_late -> restores deadline back to planned_date_end and reverts to overdue_past
+        # Un-reach m_late -> clears the reach stamp and reverts to overdue_past
         m_late.toggle_is_reached(False)
-        self.assertEqual(m_late.deadline, past_end)
+        self.assertFalse(m_late.deadline)
+        self.assertEqual(m_late.planned_date_end, past_end)
         d_reopened = Task.get_all_in_one_timeline_data(project_id=proj.id)
         r_late_reopened = next(r for r in d_reopened["tasks"] if r["id"] == f"milestone_{m_late.id}")
         self.assertTrue(r_late_reopened["is_overdue_past"])
         self.assertFalse(r_late_reopened["has_deadline_delay"])
+
+    def test_35_reopen_open_ended_and_auto_plan_never_overdue(self):
+        """Reopening an infinite project restores ∞, R1 auto-plan tasks are never overdue, completed projects show 100%."""
+        today = fields.Date.today()
+        Project = self.env["project.project"]
+        Task = self.env["project.task"]
+        Update = self.env["project.update"]
+
+        def row(data, key):
+            return next(r for r in data["tasks"] if r["id"] == key)
+
+        # 1. Infinite project: Complete fills date automatically, reopening clears it again (back to ∞)
+        p_inf = Project.create({"name": "Reopen Infinite Project", "date_start": today - timedelta(days=30)})
+        Update.create({"name": "Complete", "project_id": p_inf.id, "status": "done"})
+        self.assertEqual(p_inf.date, today)
+        self.assertTrue(p_inf.date_is_auto)
+        Update.create({"name": "Reopen", "project_id": p_inf.id, "status": "on_track"})
+        self.assertFalse(p_inf.date)
+        self.assertFalse(p_inf.date_is_auto)
+        self.assertFalse(p_inf.actual_finish_date)
+        r_inf = row(Task.get_all_in_one_timeline_data(project_id=p_inf.id), f"proj_{p_inf.id}")
+        self.assertTrue(r_inf["is_continuous"])
+        self.assertFalse(r_inf["is_overdue_past"])
+
+        # A manually planned end date is kept on reopen
+        p_fixed = Project.create({
+            "name": "Reopen Fixed Project",
+            "date_start": today - timedelta(days=30),
+            "date": today + timedelta(days=10),
+        })
+        Update.create({"name": "Complete", "project_id": p_fixed.id, "status": "done"})
+        Update.create({"name": "Reopen", "project_id": p_fixed.id, "status": "on_track"})
+        self.assertEqual(p_fixed.date, today + timedelta(days=10))
+        self.assertFalse(p_fixed.date_is_auto)
+
+        # 2. R1 auto-plan leaf task whose derived end is in the past (paused / reopened yesterday): ∞, not 🔥
+        p_r1 = Project.create({"name": "R1 Auto Plan Project"})
+        t_r1 = Task.create({"name": "R1 Auto Plan Task", "project_id": p_r1.id})
+        past_s = datetime.combine(today - timedelta(days=2), time(8, 0))
+        t_r1.write({"planned_date_start": past_s, "planned_date_end": past_s + timedelta(hours=2), "plan_is_auto": True})
+        self.assertTrue(t_r1.plan_is_auto)
+        d_r1 = Task.get_all_in_one_timeline_data(project_id=p_r1.id)
+        r_task = row(d_r1, f"task_{t_r1.id}")
+        r_proj = row(d_r1, f"proj_{p_r1.id}")
+        self.assertTrue(r_task["is_continuous"])
+        self.assertFalse(r_task["is_overdue_past"])
+        self.assertGreaterEqual(r_task["end_date"][:10], today.strftime("%Y-%m-%d"))
+        self.assertFalse(r_proj["is_overdue_past"])
+        self.assertFalse(r_proj["has_overdue_tasks"])
+        # Project-less open-ended task (e.g. Odoo "Welcome" task) is ∞, so it is not listed under 🔥
+        t_loose = Task.create({"name": "Loose Open Task", "project_id": False, "user_ids": [(6, 0, [self.env.uid])]})
+        t_loose.flush_recordset()
+        self.env.cr.execute("UPDATE project_task SET create_date = %s WHERE id = %s", (datetime.now() - timedelta(days=40), t_loose.id))
+        t_loose.invalidate_recordset(["create_date"])
+        overdue_ids = {r["id"] for r in Task.get_all_in_one_timeline_data(only_overdue=True)["tasks"]}
+        self.assertNotIn(f"task_{t_r1.id}", overdue_ids)
+        self.assertNotIn(f"task_{t_loose.id}", overdue_ids)
+
+        # The same dates as a MANUAL plan are a commitment -> overdue
+        t_r1.write({"plan_is_auto": False})
+        r_task_manual = row(Task.get_all_in_one_timeline_data(project_id=p_r1.id), f"task_{t_r1.id}")
+        self.assertFalse(r_task_manual["is_continuous"])
+        self.assertTrue(r_task_manual["is_overdue_past"])
+
+        # 3. Project marked Complete with unfinished tasks shows 100% (consistent with completed tasks)
+        p_part = Project.create({
+            "name": "Partially Done Project",
+            "date_start": today - timedelta(days=10),
+            "date": today + timedelta(days=10),
+        })
+        Task.create({"name": "Done Part", "project_id": p_part.id, "state": "1_done"})
+        Task.create({"name": "Open Part", "project_id": p_part.id})
+        Update.create({"name": "Complete", "project_id": p_part.id, "status": "done"})
+        r_part = row(Task.get_all_in_one_timeline_data(project_id=p_part.id), f"proj_{p_part.id}")
+        self.assertTrue(r_part["is_done"])
+        self.assertEqual(r_part["progress"], 1.0)
+
+    def test_36_mo_parent_child_nesting(self):
+        """Child MOs (mrp.production.group child_ids) nest under their primary parent MO, appear once, roll up overdue."""
+        if "mrp.production" not in self.env or "production_group_id" not in self.env["mrp.production"]._fields:
+            self.skipTest("mrp with production groups is not installed")
+        if "project_id" not in self.env["mrp.production"]._fields:
+            self.skipTest("mrp.production has no project_id")
+        prod = self.env["product.product"].search([], limit=1)
+        if not prod:
+            self.skipTest("no product available")
+        Project = self.env["project.project"]
+        Task = self.env["project.task"]
+        MO = self.env["mrp.production"]
+        now = fields.Datetime.now()
+
+        def mk_mo(name, proj, start_days, dl_days, state="confirmed", group=None):
+            vals = {
+                "name": name,
+                "product_id": prod.id,
+                "product_uom_id": prod.uom_id.id,
+                "product_qty": 1.0,
+                "project_id": proj.id if proj else False,
+                "date_start": now + timedelta(days=start_days),
+                "date_deadline": now + timedelta(days=dl_days),
+                "state": state,
+            }
+            if group:
+                vals["production_group_id"] = group.id
+            return MO.create(vals)
+
+        def link(parent, child):
+            parent.production_group_id.child_ids = [(4, child.production_group_id.id)]
+
+        def rows_by_id(data):
+            ids = [r["id"] for r in data["tasks"]]
+            self.assertEqual(len(ids), len(set(ids)), "duplicate row ids in payload")
+            return {r["id"]: r for r in data["tasks"]}
+
+        p_main = Project.create({"name": "MO Tree Project"})
+        p_other = Project.create({"name": "MO Tree Other Project"})
+        parent = mk_mo("QA_TREE_PARENT", p_main, -5, 10, state="progress")
+        parent2 = mk_mo("QA_TREE_PARENT_2", p_main, 2, 20)
+        child_a = mk_mo("QA_TREE_CHILD_A", False, -10, -3)          # no project, overdue
+        child_b = mk_mo("QA_TREE_CHILD_B", p_main, -4, 8)
+        grand_g = mk_mo("QA_TREE_GRAND_G", False, -12, -6)          # no project, overdue
+        child_z = mk_mo("QA_TREE_CHILD_Z", p_other, -3, 9)          # other project
+        child_x = mk_mo("QA_TREE_CANCEL", False, -3, 5, state="cancel")
+        bo_2 = mk_mo("QA_TREE_PARENT-002", p_main, -5, 10, group=parent.production_group_id)  # backorder: same group
+        link(parent, child_a)
+        link(parent2, child_a)   # multi-parent
+        link(parent, child_b)
+        link(child_a, grand_g)
+        link(parent, child_z)
+        link(parent, child_x)
+        cyc_1 = mk_mo("QA_TREE_CYCLE_1", p_other, 1, 5)
+        cyc_2 = mk_mo("QA_TREE_CYCLE_2", p_other, 1, 5)
+        link(cyc_1, cyc_2)
+        link(cyc_2, cyc_1)
+
+        # 1. "Visi projektai": nesting, pull-in of no-project / other-project children, single placement
+        pv = {"model_name": "project.project"}  # Projects menu -> Timeline (projects without tasks are listed too)
+        rows = rows_by_id(Task.get_all_in_one_timeline_data(project_id=0, **pv))
+        k = lambda mo: f"mo_{mo.id}"
+        self.assertEqual(rows[k(parent)]["parent"], f"mo_group_{p_main.id}")
+        self.assertEqual(rows[k(child_a)]["parent"], k(parent))            # earliest parent wins
+        self.assertIn(parent2.name, rows[k(child_a)]["also_needed_by"])
+        self.assertEqual(rows[k(child_b)]["parent"], k(parent))
+        self.assertEqual(rows[k(grand_g)]["parent"], k(child_a))
+        self.assertEqual(rows[k(child_z)]["parent"], k(parent))            # pulled from the other project
+        self.assertEqual(rows[k(bo_2)]["parent"], f"mo_group_{p_main.id}")  # backorder stays a sibling
+        self.assertNotIn(k(child_x), rows)                                  # cancelled child hidden
+        self.assertNotEqual(rows.get(k(child_a), {}).get("parent"), "mo_standalone_group")
+        # roll-up flags for collapsed parents
+        self.assertTrue(rows[k(child_a)]["is_overdue_past"])
+        self.assertTrue(rows[k(child_a)]["has_overdue_children"])
+        self.assertTrue(rows[k(parent)]["has_overdue_children"])
+        self.assertEqual(rows[k(parent)]["mo_overdue_child_count"], 2)
+        self.assertEqual(rows[k(parent)]["mo_descendant_count"], 4)
+        self.assertEqual(rows[k(parent)]["mo_child_count"], 3)
+        self.assertEqual(rows[k(child_a)]["mo_parent_name"], parent.name)
+        # parent rows are emitted before their children
+        order = [r["id"] for r in Task.get_all_in_one_timeline_data(project_id=0, **pv)["tasks"]]
+        self.assertLess(order.index(k(parent)), order.index(k(child_a)))
+        self.assertLess(order.index(k(child_a)), order.index(k(grand_g)))
+        # cycle: both MOs shown exactly once, one is the root
+        self.assertIn(k(cyc_1), rows)
+        self.assertIn(k(cyc_2), rows)
+        cyc_parents = {rows[k(cyc_1)]["parent"], rows[k(cyc_2)]["parent"]}
+        self.assertIn(f"mo_group_{p_other.id}", cyc_parents)
+
+        # 2. Explicit filter on the child's own project: parent is not visible -> child stays in its project
+        rows_other = rows_by_id(Task.get_all_in_one_timeline_data(project_id=p_other.id, **pv))
+        self.assertEqual(rows_other[k(child_z)]["parent"], f"mo_group_{p_other.id}")
+
+        # 3. Project-level filter (active): cross-project children keep their own project
+        rows_active = rows_by_id(Task.get_all_in_one_timeline_data(project_id="active", **pv))
+        self.assertEqual(rows_active[k(child_z)]["parent"], f"mo_group_{p_other.id}")
+        self.assertEqual(rows_active[k(child_a)]["parent"], k(parent))
+
+        # 4. only_mo filter nests too
+        rows_mo = rows_by_id(Task.get_all_in_one_timeline_data(only_mo=True))
+        self.assertEqual(rows_mo[k(child_a)]["parent"], k(parent))
+        self.assertEqual(rows_mo[k(grand_g)]["parent"], k(child_a))
+        self.assertIsNone(rows_mo[k(parent)]["parent"])
+
+    def test_37_deadline_stamped_only_on_atlikta(self):
+        """Deadline = Atlikta finish stamp: never written while working / on Patvirtinta, stamped on Atlikta,
+        parent container gets the latest child stamp, pause never writes it, guards and migration helper."""
+        from odoo.addons.GanntLT.models.project_task import gannt_lt_migration_once
+
+        Task = self.env["project.task"]
+        now = fields.Datetime.now().replace(microsecond=0)
+        past_s, past_e = now - timedelta(days=10), now - timedelta(days=3)
+
+        def row(t):
+            data = Task.get_all_in_one_timeline_data(domain=[("project_id", "=", self.project.id)])
+            return next(item for item in data["tasks"] if item["id"] == f"task_{t.id}")
+
+        parent = Task.create({
+            "name": "DL Parent", "project_id": self.project.id,
+            "planned_date_start": past_s, "planned_date_end": past_e, "plan_is_auto": False,
+        })
+        c1 = Task.create({
+            "name": "DL Child 1", "project_id": self.project.id, "parent_id": parent.id,
+            "planned_date_start": past_s, "planned_date_end": past_e, "plan_is_auto": False,
+        })
+        c2 = Task.create({
+            "name": "DL Child 2", "project_id": self.project.id, "parent_id": parent.id,
+            "planned_date_start": past_s, "planned_date_end": past_e, "plan_is_auto": False,
+        })
+
+        # 1. Working past the planned end (timer + pause) never writes a deadline; the row is overdue instead
+        c1.with_user(self.user_a).action_timer_start()
+        stop_vals, info = c1._work_stop_vals(now, 3600, finished=False)
+        self.assertNotIn("date_deadline", stop_vals)
+        self.assertGreater(info["late_min"], 0)
+        c1.with_user(self.user_a).action_timer_finish()
+        self.assertEqual(c1.state, "03_approved")
+        self.assertFalse(c1.date_deadline)
+        self.assertFalse(parent.date_deadline)
+
+        # 2. Atlikta stamps the child; parent is Atlikta only when all children are Atlikta
+        c1.write({"state": "1_done"})
+        self.assertTrue(c1.date_deadline and c1.deadline_is_auto)
+        self.assertTrue(row(c1)["has_deadline_delay"], "Atlikta after the planned end -> red tail")
+        self.assertNotEqual(parent.state, "1_done")
+        self.assertFalse(parent.date_deadline)
+        # Can Edit (admin) corrects c1's stamp to an earlier moment
+        c1_fixed = now - timedelta(days=1)
+        c1.write({"date_deadline": c1_fixed})
+        self.assertEqual(c1.date_deadline, c1_fixed)
+        self.assertFalse(c1.deadline_is_auto)
+
+        c2.write({"state": "1_done"})
+        parent.invalidate_recordset()
+        self.assertEqual(parent.state, "1_done")
+        self.assertEqual(parent.date_deadline, max(c1.date_deadline, c2.date_deadline))
+        self.assertTrue(parent.deadline_is_auto)
+        self.assertTrue(row(parent)["has_deadline_delay"])
+
+        # 3. A child leaves Atlikta -> parent leaves Atlikta and loses its stamp
+        c2.write({"state": "01_in_progress"})
+        parent.invalidate_recordset()
+        self.assertNotEqual(parent.state, "1_done")
+        self.assertFalse(parent.date_deadline)
+        self.assertFalse(c2.date_deadline)
+        self.assertEqual(c1.date_deadline, c1_fixed, "Untouched Atlikta child keeps its stamp")
+
+        # 4. Creating a task directly as Atlikta stamps it
+        t_new_done = Task.create({"name": "DL Created Done", "project_id": self.project.id, "state": "1_done"})
+        self.assertTrue(t_new_done.date_deadline and t_new_done.deadline_is_auto)
+
+        # 5. Non-editor (Can Track Time) cannot correct a stamp; typing one on an open task sets the plan instead
+        with self.assertRaises(AccessError):
+            c1.with_user(self.user_a).write({"date_deadline": now})
+        t_open = Task.create({"name": "DL Open", "project_id": self.project.id})
+        t_open.with_user(self.user_a).write({"date_deadline": now + timedelta(days=4)})
+        self.assertFalse(t_open.date_deadline)
+        self.assertTrue(t_open.planned_date_end)
+
+        # 6. Milestone reached -> stamp today; un-reached -> cleared
+        if "allow_milestones" in self.project._fields:
+            self.project.allow_milestones = True
+        ms = self.env["project.milestone"].create({
+            "name": "DL Milestone", "project_id": self.project.id,
+            "date_start": fields.Date.today() - timedelta(days=9), "planned_date_end": fields.Date.today() - timedelta(days=2),
+        })
+        ms.toggle_is_reached(True)
+        self.assertEqual(ms.deadline, fields.Date.context_today(ms))
+        with self.assertRaises(AccessError):
+            ms.with_user(self.user_a).write({"deadline": fields.Date.today() - timedelta(days=1)})
+        ms.toggle_is_reached(False)
+        self.assertFalse(ms.deadline)
+
+        # 7. One-shot migration helper and no open task keeps a deadline
+        key = "GanntLT.test_once_%s" % self.project.id
+        self.assertTrue(gannt_lt_migration_once(self.env.cr, key))
+        self.assertFalse(gannt_lt_migration_once(self.env.cr, key))
+        self.assertEqual(
+            Task.search_count([("project_id", "=", self.project.id), ("state", "!=", "1_done"), ("date_deadline", "!=", False)]),
+            0,
+        )
+
+    def test_38_timer_sessions_never_lost_and_restart_after_changes(self):
+        """Timer safety on a controlled clock (Europe/Vilnius, standard calendar):
+        restart + pause after Changes requested on an approved R1 task must not crash; cancel / form status
+        change while running book the session; only working hours are booked (one line per day); a second
+        Pradėti auto-pauses the worker's other timer and warns; blocked tasks cannot start; no employee -> blocked."""
+        Task = self.env["project.task"]
+        self.project.allow_timesheets = True
+        for u in (self.user_a, self.user_b):
+            u.tz = "Europe/Vilnius"
+        clock = {"now": datetime(2026, 11, 24, 8, 0, 0)}  # Tue 10:00 local
+        self.patch(fields.Datetime, "now", lambda *a, **k: clock["now"])
+
+        def advance(minutes):
+            clock["now"] = clock["now"] + timedelta(minutes=minutes)
+
+        def lines(t):
+            return self.env["account.analytic.line"].sudo().search([("task_id", "=", t.id)], order="date")
+
+        def ts_hours(t):
+            return round(sum(lines(t).mapped("unit_amount")), 3)
+
+        def pause(t, user=None):
+            self.env["project.task.pause.wizard"].with_user(user or self.user_a).create(
+                {"task_id": t.id, "reason": "QA", "timer_start": t.timer_start}).action_confirm_pause()
+
+        # 1. R1 work on a Saturday, Baigti, Changes requested -> restart + pause (used to crash)
+        clock["now"] = datetime(2026, 11, 21, 9, 0, 0)  # Saturday
+        t = Task.create({"name": "Weekend R1", "project_id": self.project.id})
+        tw = t.with_user(self.user_a)
+        tw.action_timer_start()
+        advance(120)
+        tw.action_timer_finish()
+        self.assertTrue(t.has_been_approved)
+        self.assertEqual(ts_hours(t), 0, "Weekend time is not booked")
+        t.write({"state": "02_changes_requested"})
+        clock["now"] = datetime(2026, 11, 24, 8, 0, 0)
+        tw.action_timer_start()
+        self.assertTrue(t.is_timer_running)
+        advance(20)
+        pause(t)  # used to raise "Suplanuotų valandų negalima sumažinti"
+        self.assertTrue(t.is_paused)
+        self.assertAlmostEqual(t.allocated_hours, 20 / 60.0, delta=0.02, msg="R1 pause hours = time worked")
+        tw.action_timer_start()
+        advance(10)
+        tw.action_timer_finish()
+        self.assertEqual(t.state, "03_approved")
+        self.assertAlmostEqual(ts_hours(t), 30 / 60.0, delta=0.02)
+
+        # 2. Cancel while running keeps the session
+        t_c = Task.create({"name": "Cancel running", "project_id": self.project.id})
+        t_c.with_user(self.user_a).action_timer_start()
+        advance(40)
+        t_c.with_user(self.user_a).write({"state": "1_canceled"})
+        self.assertFalse(t_c.is_timer_running)
+        self.assertAlmostEqual(ts_hours(t_c), 40 / 60.0, delta=0.02)
+        self.assertGreaterEqual(t_c.timer_total_seconds, 2400)
+
+        # 3. Form status change to Patvirtinta / Atlikta while running books the session like Baigti
+        t_a = Task.create({"name": "Approve running", "project_id": self.project.id})
+        t_a.with_user(self.user_a).action_timer_start()
+        advance(20)
+        t_a.with_user(self.user_a).write({"state": "03_approved"})
+        self.assertFalse(t_a.is_timer_running)
+        self.assertAlmostEqual(ts_hours(t_a), 20 / 60.0, delta=0.02)
+        t_d = Task.create({"name": "Done running", "project_id": self.project.id})
+        t_d.with_user(self.user_a).action_timer_start()
+        advance(25)
+        t_d.write({"state": "1_done"})
+        self.assertFalse(t_d.is_timer_running)
+        self.assertAlmostEqual(ts_hours(t_d), 25 / 60.0, delta=0.02)
+        self.assertTrue(t_d.date_deadline)
+
+        # 4. One worker = one task: a second Pradėti asks for the pause reason of the running task first
+        clock["now"] = datetime(2026, 11, 25, 8, 0, 0)  # Wed 10:00 local
+        t_1 = Task.create({"name": "First task", "project_id": self.project.id})
+        t_2 = Task.create({"name": "Second task", "project_id": self.project.id})
+        self.assertIs(t_1.with_user(self.user_a).action_timer_start(), True)
+        advance(30)
+        res = t_2.with_user(self.user_a).action_timer_start()
+        self.assertEqual(res.get("res_model"), "project.task.pause.wizard")
+        self.assertEqual(res["target"], "new")
+        self.assertEqual(res["context"]["default_task_id"], t_1.id)
+        self.assertEqual(res["context"]["default_next_task_id"], t_2.id)
+        # Nothing changes until the worker explains the pause (cancel = keep working on the first task)
+        self.assertTrue(t_1.is_timer_running)
+        self.assertFalse(t_2.is_timer_running)
+        wiz = self.env["project.task.pause.wizard"].with_user(self.user_a).with_context(res["context"]).create(
+            {"reason": "Skubus kitas darbas"})
+        self.assertEqual(wiz.task_id, t_1)
+        self.assertEqual(wiz.next_task_id, t_2)
+        wiz.action_confirm_pause()
+        self.assertTrue(t_1.is_paused and not t_1.is_timer_running)
+        self.assertEqual(t_1.last_pause_reason, "Skubus kitas darbas")
+        self.assertAlmostEqual(ts_hours(t_1), 0.5, delta=0.02)
+        self.assertTrue(t_2.is_timer_running)
+        self.assertEqual(
+            Task.search_count([("is_timer_running", "=", True), ("active_user_id", "=", self.user_a.id)]), 1)
+        pause(t_2)
+
+        # 5. Blocked by an unfinished predecessor: greyed out + server refuses; free once predecessor Patvirtinta
+        pred = Task.create({"name": "Predecessor", "project_id": self.project.id})
+        succ = Task.create({"name": "Successor", "project_id": self.project.id, "depend_on_ids": [(4, pred.id)]})
+        self.assertTrue(succ.is_dependency_blocked)
+        with self.assertRaises(UserError):
+            succ.with_user(self.user_a).action_timer_start()
+        self.assertFalse(succ.is_timer_running)
+        pred.write({"state": "03_approved"})
+        succ.invalidate_recordset(["is_dependency_blocked"])
+        self.assertFalse(succ.is_dependency_blocked)
+        self.assertTrue(succ.with_user(self.user_a).action_timer_start())
+        pause(succ)
+
+        # 6. Forgotten timer over a weekend: only working hours, one timesheet line per day
+        clock["now"] = datetime(2026, 11, 27, 14, 0, 0)  # Fri 16:00 local
+        t_f = Task.create({"name": "Forgotten", "project_id": self.project.id})
+        t_f.with_user(self.user_a).action_timer_start()
+        clock["now"] = datetime(2026, 11, 30, 7, 0, 0)  # Mon 09:00 local
+        pause(t_f)
+        f_lines = lines(t_f)
+        self.assertEqual(f_lines.mapped("date"), [date(2026, 11, 27), date(2026, 11, 30)])
+        self.assertEqual([round(h, 2) for h in f_lines.mapped("unit_amount")], [1.0, 1.0])
+        self.assertAlmostEqual(t_f.timer_total_seconds, 7200, delta=60)
+        self.assertTrue(t_f.message_ids.filtered(lambda m: "neįskaitytas" in (m.body or "")))
+
+        # 7. No employee record -> Pradėti blocked (projects with timesheets); fine where timesheets are off
+        no_emp = self._make_user("no_emp_worker", [
+            "base.group_user", "project.group_project_user", "GanntLT.group_gannt_lt_worker", "hr_timesheet.group_hr_timesheet_user",
+        ])
+        t_ne = Task.create({"name": "No employee", "project_id": self.project.id})
+        with self.assertRaises(UserError):
+            t_ne.with_user(no_emp).action_timer_start()
+        p_nts = self.env["project.project"].create({"name": "No TS project", "allow_timesheets": False, "privacy_visibility": "employees"})
+        t_nts = Task.create({"name": "No TS task", "project_id": p_nts.id})
+        self.assertTrue(t_nts.with_user(no_emp).action_timer_start())
+
+    def test_39_pre_release_timer_and_project_fixes(self):
+        """Pre-release fixes: archiving / Laukiama pause a running timer (session booked); Baigti is refused on a
+        blocked task that is not running (allowed while running); the pause dialog shows the WORKING time that
+        will be booked; a project whose tasks are all finished but not Complete is 'Patvirtinta' (no checkmark,
+        stays in the active filter) until the PM completes it."""
+        Task = self.env["project.task"]
+        self.project.allow_timesheets = True
+        self.user_a.tz = "Europe/Vilnius"
+        clock = {"now": datetime(2026, 11, 24, 8, 0, 0)}  # Tue 10:00 local
+        self.patch(fields.Datetime, "now", lambda *a, **k: clock["now"])
+
+        def advance(minutes):
+            clock["now"] = clock["now"] + timedelta(minutes=minutes)
+
+        def ts_hours(t):
+            return round(sum(self.env["account.analytic.line"].sudo().search(
+                [("task_id", "=", t.id)]).mapped("unit_amount")), 3)
+
+        # 1. Archiving a running task books the session and pauses it (no hidden running timer)
+        t_arch = Task.create({"name": "Archive running", "project_id": self.project.id})
+        t_arch.with_user(self.user_a).action_timer_start()
+        advance(30)
+        t_arch.write({"active": False})
+        self.assertFalse(t_arch.active)
+        self.assertFalse(t_arch.is_timer_running)
+        self.assertTrue(t_arch.is_paused)
+        self.assertIn("suarchyvuota", t_arch.last_pause_reason)
+        self.assertAlmostEqual(ts_hours(t_arch), 0.5, delta=0.02)
+        self.assertEqual(Task.with_context(active_test=False).search_count(
+            [("is_timer_running", "=", True), ("active_user_id", "=", self.user_a.id)]), 0)
+
+        # 2. Status -> Laukiama while running: booked + paused; Changes requested keeps the timer running
+        t_wait = Task.create({"name": "Waiting running", "project_id": self.project.id})
+        t_wait.with_user(self.user_a).action_timer_start()
+        advance(15)
+        t_wait.with_user(self.user_a).write({"state": "04_waiting_normal"})
+        self.assertFalse(t_wait.is_timer_running)
+        self.assertTrue(t_wait.is_paused)
+        self.assertAlmostEqual(ts_hours(t_wait), 0.25, delta=0.02)
+        t_chg = Task.create({"name": "Changes running", "project_id": self.project.id})
+        t_chg.with_user(self.user_a).action_timer_start()
+        t_chg.write({"state": "02_changes_requested"})
+        self.assertTrue(t_chg.is_timer_running, "Koregavimas: the worker keeps working on the changes")
+        self.env["project.task.pause.wizard"].with_user(self.user_a).create(
+            {"task_id": t_chg.id, "reason": "QA", "timer_start": t_chg.timer_start}).action_confirm_pause()
+
+        # 3. Baigti on a blocked task: refused when not running, allowed while running
+        pred = Task.create({"name": "Pred B", "project_id": self.project.id})
+        succ = Task.create({"name": "Succ B", "project_id": self.project.id, "depend_on_ids": [(4, pred.id)]})
+        with self.assertRaises(UserError):
+            succ.with_user(self.user_a).action_timer_finish()
+        self.assertNotIn(succ.state, ("03_approved", "1_done"))
+        pred.write({"state": "03_approved"})
+        succ.invalidate_recordset(["is_dependency_blocked"])
+        succ.with_user(self.user_a).action_timer_start()
+        advance(10)
+        pred.write({"state": "01_in_progress"})  # predecessor reopened mid-work
+        succ.invalidate_recordset(["is_dependency_blocked"])
+        self.assertTrue(succ.is_dependency_blocked)
+        self.assertTrue(succ.with_user(self.user_a).action_timer_finish())
+        self.assertEqual(succ.state, "03_approved")
+        self.assertAlmostEqual(ts_hours(succ), 10 / 60.0, delta=0.02)
+
+        # 4. Pause dialog shows the working time that will be booked, not the wall-clock time
+        clock["now"] = datetime(2026, 11, 27, 14, 0, 0)  # Fri 16:00 local
+        t_w = Task.create({"name": "Wizard display", "project_id": self.project.id})
+        t_w.with_user(self.user_a).action_timer_start()
+        clock["now"] = datetime(2026, 11, 30, 7, 0, 0)  # Mon 09:00 local -> 1 h + 1 h working time
+        wiz = self.env["project.task.pause.wizard"].with_user(self.user_a).create(
+            {"task_id": t_w.id, "reason": "QA", "timer_start": t_w.timer_start})
+        self.assertIn("2 val. darbo laiko", wiz.duration_display)
+        self.assertIn("neįskaitoma", wiz.duration_display)
+        wiz.action_confirm_pause()
+        self.assertAlmostEqual(ts_hours(t_w), 2.0, delta=0.02)
+
+        # 5. All tasks finished, project not Complete -> Patvirtinta, no checkmark, stays in the active filter
+        proj = self.env["project.project"].create({"name": "All done not complete", "privacy_visibility": "employees"})
+        for name in ("A", "B"):
+            Task.create({"name": name, "project_id": proj.id, "state": "1_done"})
+
+        def p_row(**kw):
+            data = Task.get_all_in_one_timeline_data(project_id=proj.id, **kw)
+            return next((r for r in data["tasks"] if r["id"] == f"proj_{proj.id}"), None)
+
+        row = p_row()
+        self.assertEqual(row["state"], "03_approved")
+        self.assertFalse(row["is_done"])
+        self.assertTrue(row["all_tasks_done"])
+        self.assertFalse(row["is_overdue_past"])
+        self.assertFalse(proj.date_deadline, "No Complete stamp before the PM completes the project")
+        self.assertIsNotNone(p_row(only_active=True), "Waiting for Complete -> still in the active filter")
+        self.env["project.update"].create({"name": "Done", "project_id": proj.id, "status": "done"})
+        row = p_row()
+        self.assertEqual(row["state"], "1_done")
+        self.assertTrue(row["is_done"])
+        self.assertTrue(proj.date_deadline)
+        self.assertIsNone(p_row(only_active=True))
 
 
 class TestGanntLTExportHttp(HttpCase):
