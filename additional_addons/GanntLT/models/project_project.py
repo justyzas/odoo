@@ -2,9 +2,9 @@
 import logging
 from datetime import datetime, time
 from odoo import _, api, fields, models
-from odoo.exceptions import ValidationError
+from odoo.exceptions import AccessError, ValidationError
 from odoo.tools.sql import column_exists
-from .project_task import calculate_lithuanian_working_hours
+from .project_task import calculate_lithuanian_working_hours, gannt_lt_migration_once
 
 _logger = logging.getLogger(__name__)
 
@@ -17,7 +17,8 @@ class ProjectProject(models.Model):
         copy=False,
         index=True,
         tracking=True,
-        help="Final deadline for the project. If later than the planned date, indicates delay.",
+        help="Real finish date: stamped automatically when the project is marked Complete (cleared on reopen). "
+             "Later than the planned end date = delay (red tail), earlier = early finish (green tail).",
     )
     actual_finish_date = fields.Date(
         string="Faktinė pabaiga",
@@ -31,6 +32,13 @@ class ProjectProject(models.Model):
         copy=False,
         help="True when date_deadline was automatically set by completing the project late.",
     )
+    date_is_auto = fields.Boolean(
+        string="Auto End Date",
+        default=False,
+        copy=False,
+        help="True when the end date was filled automatically by completing an open-ended project; "
+             "reopening the project clears it again so the project stays open-ended (∞).",
+    )
     has_been_approved = fields.Boolean(
         string="Patvirtintas planas (Užrakinta)",
         default=False,
@@ -42,6 +50,14 @@ class ProjectProject(models.Model):
         compute="_compute_can_edit_gannt_dates",
         string="Can Edit GanntLT Dates",
     )
+    can_edit_deadline = fields.Boolean(
+        compute="_compute_can_edit_deadline",
+        string="Can Edit Deadline Stamp",
+    )
+    is_completed_gannt = fields.Boolean(
+        compute="_compute_can_edit_deadline",
+        string="Completed (GanntLT)",
+    )
 
     @api.depends_context("uid")
     def _compute_can_edit_gannt_dates(self):
@@ -50,6 +66,14 @@ class ProjectProject(models.Model):
         can_edit = task_env._has_edit_rights() or not task_env._has_view_rights()
         for rec in self:
             rec.can_edit_gannt_dates = can_edit
+
+    @api.depends_context("uid")
+    @api.depends("last_update_status", "stage_id")
+    def _compute_can_edit_deadline(self):
+        can_edit = self.env["project.task"]._has_edit_rights()
+        for rec in self:
+            rec.can_edit_deadline = can_edit
+            rec.is_completed_gannt = bool(rec.id) and rec._is_project_completed()
 
     def _is_project_completed(self):
         """Returns True when the project is in a Done/Complete status or closed stage."""
@@ -84,6 +108,33 @@ class ProjectProject(models.Model):
                 self.env.cr.execute("""
                     ALTER TABLE project_project ALTER COLUMN billing_type SET DEFAULT 'not_billable'
                 """)
+        if gannt_lt_migration_once(self.env.cr, "GanntLT.deadline_stamp_v1.project"):
+            # Deadline = Complete stamp. On open projects a typed deadline was a plan -> planned end date;
+            # completed projects get their real finish date (actual_finish_date).
+            completed_sql = """
+                (p.last_update_status = 'done' OR EXISTS (
+                    SELECT 1 FROM project_project_stage st WHERE st.id = p.stage_id AND st.fold = TRUE
+                ))
+            """
+            self.env.cr.execute(f"""
+                UPDATE project_project p
+                SET date = p.date_deadline
+                WHERE p.date_deadline IS NOT NULL AND p.date IS NULL
+                  AND (p.date_start IS NULL OR p.date_start <= p.date_deadline)
+                  AND NOT {completed_sql}
+            """)
+            self.env.cr.execute(f"""
+                UPDATE project_project p
+                SET date_deadline = NULL, deadline_is_auto = FALSE
+                WHERE p.date_deadline IS NOT NULL AND NOT {completed_sql}
+            """)
+            self.env.cr.execute(f"""
+                UPDATE project_project p
+                SET date_deadline = p.actual_finish_date, deadline_is_auto = TRUE
+                WHERE p.actual_finish_date IS NOT NULL
+                  AND (p.date_deadline IS NULL OR p.deadline_is_auto IS NOT TRUE)
+                  AND {completed_sql}
+            """)
         return res
 
     @api.model
@@ -98,9 +149,16 @@ class ProjectProject(models.Model):
         for vals in vals_list:
             if "billing_type" in self._fields and not vals.get("billing_type"):
                 vals["billing_type"] = "not_billable"
+            if "date_deadline" in vals and not self.env.context.get("gannt_project_auto_finish"):
+                # Deadline = Complete stamp. On a new project a deadline is a plan -> planned end date.
+                new_dl = vals.pop("date_deadline")
+                vals.pop("deadline_is_auto", None)
+                s_chk = fields.Date.to_date(vals.get("date_start")) if vals.get("date_start") else False
+                if new_dl and not vals.get("date") and (not s_chk or fields.Date.to_date(new_dl) >= s_chk):
+                    vals["date"] = new_dl
             if "allocated_hours" not in vals:
                 s = vals.get("date_start")
-                e = vals.get("date") or vals.get("date_deadline")
+                e = vals.get("date")
                 if s and e:
                     try:
                         s_dt = fields.Date.to_date(s) if isinstance(s, str) else s
@@ -116,10 +174,6 @@ class ProjectProject(models.Model):
         vals = dict(vals)
         is_auto_finish = bool(self.env.context.get("gannt_project_auto_finish"))
         was_done = {rec.id: rec._is_project_completed() for rec in self} if not is_auto_finish else {}
-
-        task_env = self.env["project.task"]
-        if not is_auto_finish and task_env._has_view_rights() and any(k in vals for k in ("date_start", "date", "date_deadline")):
-            task_env._check_gannt_lt_edit_access()
 
         if not is_auto_finish:
             for rec in self:
@@ -137,24 +191,38 @@ class ProjectProject(models.Model):
                         raise ValidationError(_("Projektas „%s“ jau buvo užbaigtas. Pabaigos datos išvalyti negalima.") % rec.name)
                     if new_e and rec.date and new_e < rec.date:
                         raise ValidationError(_("Projektas „%s“ jau buvo užbaigtas. Pabaigos datos sutrumpinti negalima.") % rec.name)
-                if "date_deadline" in vals:
-                    new_dl = fields.Date.to_date(vals["date_deadline"]) if vals.get("date_deadline") else False
-                    if not new_dl and rec.date_deadline:
-                        raise ValidationError(_("Projektas „%s“ jau buvo užbaigtas. Termino (Deadline) išvalyti negalima.") % rec.name)
-                    if new_dl and rec.date_deadline and new_dl < rec.date_deadline:
-                        raise ValidationError(_("Projektas „%s“ jau buvo užbaigtas. Termino (Deadline) sutrumpinti negalima.") % rec.name)
+
+        if "date_deadline" in vals and not is_auto_finish:
+            # Deadline = Complete stamp: on an open project a typed deadline is a plan -> planned end date;
+            # on a completed project only GanntLT Can Edit may correct the stamp.
+            new_dl = vals.get("date_deadline")
+            done_recs = self.filtered(lambda r: r._is_project_completed())
+            if done_recs and not self.env["project.task"]._has_edit_rights():
+                raise AccessError(_("Terminą (faktinę pabaigą) gali taisyti tik „GanntLT: Can Edit“ vartotojas."))
+            open_recs = self - done_recs
+            if open_recs:
+                vals.pop("date_deadline")
+                vals.pop("deadline_is_auto", None)
+                if new_dl and "date" not in vals:
+                    dl_d = fields.Date.to_date(new_dl)
+                    no_end = open_recs.filtered(lambda r: not r.date and (not r.date_start or r.date_start <= dl_d))
+                    if no_end:
+                        no_end.write({"date": dl_d})
+                if done_recs:
+                    done_recs.write(dict(vals, date_deadline=new_dl))
+                return open_recs.write(vals) if vals else True
 
         if "date_deadline" in vals and not is_auto_finish and "deadline_is_auto" not in vals:
             vals["deadline_is_auto"] = False
+        if "date" in vals and not is_auto_finish and "date_is_auto" not in vals:
+            vals["date_is_auto"] = False
 
-        date_keys = ("date_start", "date", "date_deadline")
+        date_keys = ("date_start", "date")
         if any(k in vals for k in date_keys) and "allocated_hours" not in vals:
             if len(self) == 1:
                 rec = self[0]
                 s_val = vals["date_start"] if "date_start" in vals else rec.date_start
-                d_val = vals["date"] if "date" in vals else rec.date
-                dl_val = vals["date_deadline"] if "date_deadline" in vals else rec.date_deadline
-                e_val = d_val or dl_val
+                e_val = vals["date"] if "date" in vals else rec.date
                 if s_val and e_val:
                     try:
                         s_dt = fields.Date.to_date(s_val) if isinstance(s_val, str) else s_val
@@ -170,7 +238,7 @@ class ProjectProject(models.Model):
             else:
                 res = super().write(vals)
                 for rec in self:
-                    e_val = rec.date or rec.date_deadline
+                    e_val = rec.date
                     if rec.date_start and e_val:
                         try:
                             s_dt = fields.Date.to_date(rec.date_start) if isinstance(rec.date_start, str) else rec.date_start
@@ -195,21 +263,22 @@ class ProjectProject(models.Model):
                     fin_date = upd["actual_finish_date"]
                     if not rec.date:
                         upd["date"] = fin_date
-                    elif rec.date and fin_date > rec.date:
-                        if not rec.date_deadline or rec.deadline_is_auto or fin_date > rec.date_deadline:
-                            upd["date_deadline"] = fin_date
-                            upd["deadline_is_auto"] = True
-                    elif rec.date and fin_date <= rec.date and rec.deadline_is_auto:
-                        upd["date_deadline"] = False
-                        upd["deadline_is_auto"] = False
+                        upd["date_is_auto"] = True
+                    # Deadline = the real finish date, stamped on Complete (a Can Edit correction is kept).
+                    if not rec.date_deadline or rec.deadline_is_auto:
+                        upd["date_deadline"] = fin_date
+                        upd["deadline_is_auto"] = True
                     super(ProjectProject, rec.with_context(gannt_project_auto_finish=True, mail_notrack=True)).write(upd)
                 elif not now_done and prev_done:
                     upd = {}
                     if rec.actual_finish_date:
                         upd["actual_finish_date"] = False
-                    if rec.deadline_is_auto:
+                    if rec.date_deadline or rec.deadline_is_auto:
                         upd["date_deadline"] = False
                         upd["deadline_is_auto"] = False
+                    if rec.date_is_auto:
+                        upd["date"] = False
+                        upd["date_is_auto"] = False
                     if upd:
                         super(ProjectProject, rec.with_context(gannt_project_auto_finish=True, mail_notrack=True)).write(upd)
         return res

@@ -30,6 +30,19 @@ BLOCKED_DOMAIN_FIELDS = frozenset({
 _DOMAIN_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 
 
+def _gannt_lt_version_label():
+    """'3.4' from the manifest version '3.4.0' (Excel header), so it never goes stale after a release."""
+    try:
+        from odoo.modules.module import get_manifest
+        version = (get_manifest("GanntLT") or {}).get("version") or ""
+    except Exception:  # noqa: BLE001 - the label is cosmetic, never break the export for it
+        version = ""
+    parts = [p for p in str(version).split(".") if p]
+    if len(parts) >= 5:  # '19.0.3.4.0' -> drop the Odoo series
+        parts = parts[2:]
+    return ".".join(parts[:2]) if parts else ""
+
+
 def sanitize_excel_str(val):
     if not isinstance(val, str):
         return val
@@ -595,7 +608,7 @@ def render_project_sheet(
     safe_project_title = sanitize_excel_str(str(project_title or ""))
     ws.merge_range(0, 0, 0, 9, f"📁 PROJEKTAS: {safe_project_title}", formats["title"])
     now_str = now_dt.strftime("%Y-%m-%d %H:%M")
-    export_label = f"Eksportuota: {now_str} | GanntLT 2.2"
+    export_label = f"Eksportuota: {now_str} | GanntLT {_gannt_lt_version_label()}"
     if 10 < last_col:
         ws.merge_range(0, 10, 0, last_col, export_label, formats["export_info"])
     else:

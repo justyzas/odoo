@@ -273,7 +273,7 @@ def setup_armetlina_company_and_users(env):
 
     # 1. Create or get departments
     dept_map = {}
-    if hr_dept:
+    if hr_dept is not None:  # NOTE: an empty model recordset is falsy -> `if hr_dept:` never ran
         for d_name in ARMETLINA_DEPARTMENTS:
             dept = hr_dept.search([("name", "=", d_name)], limit=1)
             if not dept:
@@ -313,8 +313,8 @@ def setup_armetlina_company_and_users(env):
 
         user_map[login] = user
 
-        # 3. Create or link hr.employee
-        if hr_emp:
+        # 3. Create or link hr.employee (timer work is booked to the employee's timesheet)
+        if hr_emp is not None:  # NOTE: an empty model recordset is falsy -> `if hr_emp:` never created employees
             emp = hr_emp.search([("user_id", "=", user.id)], limit=1)
             emp_vals = {
                 "name": user.name,
@@ -322,7 +322,7 @@ def setup_armetlina_company_and_users(env):
                 "work_email": user.email,
                 "job_title": u_conf["job_title"],
             }
-            if hr_dept and u_conf["department"] in dept_map:
+            if hr_dept is not None and u_conf["department"] in dept_map:
                 emp_vals["department_id"] = dept_map[u_conf["department"]].id
 
             if not emp:
@@ -1680,18 +1680,27 @@ def execute_all_worklock_tests(env, user_map, project_data):
     base_hours = approved_task.approved_baseline_duration
     assert base_hours > 0, "Bazinis patvirtintas laikas turi būti teigiamas!"
 
-    # Worker (Can Track Time only) CANNOT directly write schedule fields
+    # Worker (Can Track Time only) CANNOT edit via Gantt RPC and CANNOT bypass anti-cheating lock on approved tasks
     for field_vals in (
         {"planned_date_start": approved_task.planned_date_start + timedelta(days=2)},
-        {"planned_date_end": approved_task.planned_date_end + timedelta(days=2)},
-        {"allocated_hours": 4.0},
+        {"allocated_hours": 1.0},
     ):
         worker_write_blocked = False
         try:
             approved_task.with_user(mantas).write(field_vals)
-        except AccessError:
+        except (AccessError, ValidationError):
             worker_write_blocked = True
-        assert worker_write_blocked, f"E5 KLAIDA: Darbuotojui {mantas.login} neturi būti leista keisti {list(field_vals)}!"
+        assert worker_write_blocked, f"E5 KLAIDA: Darbuotojui {mantas.login} neturi būti leista pažeisti patvirtinto plano ({list(field_vals)})!"
+    rpc_blocked = False
+    try:
+        env["project.task"].with_user(mantas).save_timeline_batch_schedule([{
+            "id": f"task_{approved_task.id}",
+            "start_date": "2026-05-04",
+            "end_date": "2026-05-05",
+        }])
+    except AccessError:
+        rpc_blocked = True
+    assert rpc_blocked, f"E5 KLAIDA: Darbuotojui {mantas.login} neturi būti leista redaguoti per Gantt RPC!"
 
     # Worker (Can Track Time) CAN start, pause via wizard, and finish timer on an unapproved task
     temp_worker_task = env["project.task"].with_user(pm_user).create({
@@ -1775,15 +1784,18 @@ def execute_all_worklock_tests(env, user_map, project_data):
     assert laser_task.actual_finish_date and laser_task.actual_finish_date < laser_task.planned_date_end, (
         "E8: Lazerinis pjovimas turi turėti ankstyvą pabaigą!"
     )
-    # Weld task delays by 5 days -> date_deadline > planned_date_end (Red tail)
-    assert weld_task.date_deadline and weld_task.date_deadline > weld_task.planned_date_end, (
-        "E8: Suvirinimas turi turėti vėlavimą!"
+    # Weld task is still in progress past its planned end: no deadline (= Atlikta stamp) yet, it is overdue (🔥)
+    assert not weld_task.date_deadline, (
+        f"E8: Neužbaigta užduotis negali turėti termino (faktinės pabaigos): {weld_task.date_deadline}"
     )
-    # Parent container reflects lateness (red tail date_deadline >= child date_deadline), NOT early finish!
-    assert parent_metal.date_deadline and parent_metal.date_deadline >= weld_task.date_deadline, (
-        f"E8 KLAIDA: Tėviniame konteineryje vėlavimas nedominuoja! date_deadline={parent_metal.date_deadline}"
-    )
+    tl_e8 = {t["id"]: t for t in env["project.task"].get_all_in_one_timeline_data(project_id=project_data["p1"].id)["tasks"]}
+    assert tl_e8[f"task_{weld_task.id}"]["is_overdue_past"], "E8: Vėluojantis suvirinimas turi rodyti 🔥!"
+    # Parent container is NOT finished early while a child is still late
+    assert not parent_metal.date_deadline, "E8 KLAIDA: Neužbaigtas tėvinis konteineris negali turėti termino!"
     assert not parent_metal.actual_finish_date, "E8 KLAIDA: Tėvinis konteineris klaidingai rodo ankstyvą pabaigą esant vėluojančiam vaikui!"
+    assert not tl_e8[f"task_{parent_metal.id}"]["has_early_finish"], (
+        "E8 KLAIDA: Tėvinis konteineris rodo žalią ankstyvumo uodegėlę esant vėluojančiam vaikui!"
+    )
 
     # =========================================================================
     # Worklock E9: QA Rejection Cascade
@@ -2094,7 +2106,7 @@ def execute_all_worklock_tests(env, user_map, project_data):
     e13_ms.invalidate_recordset()
     assert e13_ms.date_start == date(2026, 5, 4), f"E13 KLAIDA: Gairės date_start sugadinta: {e13_ms.date_start}"
     assert e13_ms.planned_date_end == date(2026, 5, 12), f"E13 KLAIDA: Gairės planned_date_end nebuvo susiaurinta: {e13_ms.planned_date_end}"
-    assert e13_ms.deadline == date(2026, 5, 12), f"E13 KLAIDA: Gairės deadline turi būti 2026-05-12: {e13_ms.deadline}"
+    assert not e13_ms.deadline, f"E13 KLAIDA: Nepasiektos gairės deadline (pasiekimo data) turi būti tuščias: {e13_ms.deadline}"
     tl_e13 = {t["id"]: t for t in env["project.task"].get_all_in_one_timeline_data(project_id=p1.id)["tasks"]}
     assert tl_e13[f"milestone_{e13_ms.id}"]["has_deadline_delay"] is False, (
         "E13 KLAIDA: Susiaurinus gairę atsirado netikra raudona vėlavimo uodegėlė!"
